@@ -275,7 +275,7 @@ bundled in-memory backend and an `unlimitedDoer`.
 | `logWith` | `LogWith` | identity (no-op wrapper) |
 | `logContext` | `(input, type) => object` | — |
 | `onEvent` | `(event: WorkEvent) => void` | — |
-| `onError` | `(err, phase: 'commit' \| 'queue') => void` | — |
+| `onError` | `(err, phase: 'commit' \| 'queue' \| 'schedule') => void` | — |
 | `onBacklog` | `(info: WorkBacklogInfo) => void` (sustained-saturation alarm; requires `backlogAfterMs`) | — (off) |
 | `backlogAfterMs` | `number` (ms continuously behind before `onBacklog` first fires) | — |
 | `backlogEveryMs` | `number` (re-fire cadence while still behind) | — (once per episode) |
@@ -821,7 +821,9 @@ Both hooks are wrapped so a throwing handler **never disrupts the engine**.
 mistaken for handler failures. `phase: 'commit'` is a failure while **recording a result the
 handler already produced** (the store/ack/pub-sub after success) — it's reported and **never
 retried** (retrying would duplicate the work). `phase: 'queue'` is a poll/routing error in the
-worker loop — it sleeps and continues. A handler's **own** error is not routed here; it
+worker loop — it sleeps and continues. `phase: 'schedule'` is a schedule tick that failed
+(the lease call, `run()`, the enqueue or a `next` function threw) — the schedule keeps ticking; see
+[scheduling](./ayepi-work-deps-schedule.md#how-scheduling-works-under-the-hood). A handler's **own** error is not routed here; it
 retries/dead-letters as usual. Off by default; a throwing `onError` is itself ignored.
 
 `accept(info: WorkAcceptInfo)` returns `false` to **decline** an item on this instance so

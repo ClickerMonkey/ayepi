@@ -424,7 +424,7 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     },
   });
 
-  const runCommitFail = async (onError?: (err: unknown, phase: 'commit' | 'queue') => void): Promise<number> => {
+  const runCommitFail = async (onError?: (err: unknown, phase: 'commit' | 'queue' | 'schedule') => void): Promise<number> => {
     let runs = 0;
     const echo = defineWork(
       'echo',

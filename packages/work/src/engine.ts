@@ -158,7 +158,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
 
   const k = (suffix: string): string => prefix + suffix;
   /** Report a swallowed non-critical error (best-effort — a throwing `onError` is itself ignored). */
-  const report = (err: unknown, phase: 'commit' | 'queue'): void => {
+  const report = (err: unknown, phase: 'commit' | 'queue' | 'schedule'): void => {
     try {
       opts.onError?.(err, phase);
     } catch {
@@ -401,7 +401,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     await pushEnvelope(next, delay);
   };
 
-  const enqueueImpl = (a: Work | string, b?: unknown, c?: unknown): WorkHandle<unknown, unknown> => {
+  const submitImpl = (a: Work | string, b?: unknown, c?: unknown): { id: string; type: string; groupId: string; ready: Promise<void> } => {
     const fromName = typeof a === 'string';
     const id = fromName ? newId() : (a as Work).id;
     const type = fromName ? a : (a as Work).type;
@@ -410,9 +410,14 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     const groupId = newId();
     const ro = resolveOptions(type, input, qOpts);
     const ready = ro.skipQueue ? runImmediate(id, type, input, groupId, ro) : submitQueued(id, type, input, groupId, ro);
+    return { id, type, groupId, ready };
+  };
+  const enqueueImpl = (a: Work | string, b?: unknown, c?: unknown): WorkHandle<unknown, unknown> => {
+    const { id, type, groupId, ready } = submitImpl(a, b, c);
     return makeHandle(id, type, groupId, ready);
   };
-  const enqueueRaw = (type: string, input: unknown): void => void enqueueImpl(type, input);
+  /** Enqueue by type + raw input (a schedule's fire); resolves once the item is on the queue, rejects if that failed. */
+  const enqueueRaw = (type: string, input: unknown): Promise<void> => submitImpl(type, input).ready;
 
   /* ---- distributed wait handles (queued) ---- */
   const makeHandle = (id: string, type: string, groupId: string, ready: Promise<void>): WorkHandle<unknown, unknown> => {
@@ -1345,7 +1350,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
   };
 
   const schedule = (config: ScheduleConfig): (() => void) => {
-    const cancel = startSchedule(config, { store, now, enqueueRaw, prefix, tick: SCHED_TICK, leaseTtl: SCHED_LEASE_TTL });
+    const cancel = startSchedule(config, { store, now, enqueueRaw, report: (err) => report(err, 'schedule'), prefix, tick: SCHED_TICK, leaseTtl: SCHED_LEASE_TTL });
     scheduleCancels.add(cancel);
     return () => {
       cancel();

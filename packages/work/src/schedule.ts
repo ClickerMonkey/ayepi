@@ -111,8 +111,10 @@ const unref = (t: { unref?: () => void }): void => void t.unref?.();
 export interface ScheduleDeps {
   readonly store: Store;
   readonly now: Clock;
-  /** Enqueue a fired instance by type + raw input. */
-  enqueueRaw(type: string, input: unknown): void;
+  /** Enqueue a fired instance by type + raw input; resolves once it is on the queue. */
+  enqueueRaw(type: string, input: unknown): Promise<void>;
+  /** Report a tick that failed (the lease call, `run()`, the enqueue or `next` threw); the schedule keeps ticking. */
+  report(err: unknown): void;
   readonly prefix: string;
   /** Tick interval (ms). */
   readonly tick: number;
@@ -134,23 +136,59 @@ function computeNext(config: ScheduleConfig, from: number): number | undefined {
 /**
  * Start a schedule's tick loop. Returns a cancel function. One instance fires per
  * occurrence (claimed via a `setNX` lease keyed by the fire's second-bucket).
+ *
+ * A tick never rejects and always re-arms: whatever throws in it (the store, `run()`, the
+ * enqueue, a `next` function) goes to `deps.report` and the loop carries on. A lease call
+ * that throws leaves the occurrence pending, so the next tick claims it again — until the
+ * occurrence is `leaseTtl` old, when another instance's lease on it may have lapsed and a
+ * late claim could fire it twice; then it is skipped (and reported). Once the lease call
+ * answers, the occurrence is decided: a `run()` or enqueue that throws after winning it is
+ * reported and the schedule moves on to the next fire time rather than firing it again.
  */
 export function startSchedule(config: ScheduleConfig, deps: ScheduleDeps): () => void {
   let cancelled = false;
   let nextAt = computeNext(config, deps.now());
+  /** The occurrence at `nextAt` is decided; the following fire time is still to compute (a `next` that threw). */
+  let advance = false;
+  /** A lease call for the occurrence at `nextAt` threw, so this tick claims it again. */
+  let leaseFailed = false;
   let timer: ReturnType<typeof setTimeout>;
+
+  const step = async (): Promise<void> => {
+    if (advance) {
+      nextAt = computeNext(config, deps.now());
+      advance = false;
+    }
+    if (nextAt === undefined || deps.now() < nextAt) {return;}
+    if (leaseFailed && deps.now() - nextAt >= deps.leaseTtl) {
+      leaseFailed = false;
+      advance = true;
+      throw new Error(`schedule "${config.name}": skipped the occurrence at ${new Date(nextAt).toISOString()}; its lease could not be claimed within ${deps.leaseTtl}ms`);
+    }
+    const bucket = Math.floor(nextAt / 1000);
+    let won: boolean;
+    try {
+      won = await deps.store.setIfNotExists(`${deps.prefix}sched:${config.name}:${bucket}`, '1', deps.leaseTtl);
+    } catch (err) {
+      leaseFailed = true; // the occurrence stays pending: the next tick claims it again
+      throw err;
+    }
+    leaseFailed = false;
+    advance = true; // decided: never fire this occurrence again, whatever run() or the enqueue do
+    if (won) {
+      const inst = config.run();
+      if (inst) {await deps.enqueueRaw(inst.type, inst.input);}
+    }
+    nextAt = computeNext(config, deps.now());
+    advance = false;
+  };
 
   const tick = async (): Promise<void> => {
     if (cancelled) {return;}
-    const t = deps.now();
-    if (nextAt !== undefined && t >= nextAt) {
-      const bucket = Math.floor(nextAt / 1000);
-      const won = await deps.store.setIfNotExists(`${deps.prefix}sched:${config.name}:${bucket}`, '1', deps.leaseTtl);
-      if (won) {
-        const inst = config.run();
-        if (inst) {deps.enqueueRaw(inst.type, inst.input);}
-      }
-      nextAt = computeNext(config, deps.now());
+    try {
+      await step();
+    } catch (err) {
+      deps.report(err);
     }
     if (!cancelled) {
       timer = setTimeout(() => void tick(), deps.tick);

@@ -306,6 +306,18 @@ wins the lease calls `run()` and enqueues the result; the next fire time is then
 Because the lease is keyed by the fire's second-bucket, exactly one instance fires per
 occurrence across the fleet.
 
+A tick never throws out of the loop and always re-arms. Whatever fails in it goes to
+`onError` with phase `'schedule'`:
+
+- **The lease call throws** (the store is down): the occurrence stays pending and the next tick
+  claims it again, so it fires late once the store recovers. Once the occurrence is
+  `SCHED_LEASE_TTL` old, another instance's lease on it may have lapsed and a late claim could
+  fire it twice, so it is skipped instead (and reported).
+- **`run()` or the enqueue throws** after this instance won the lease: reported, and the schedule
+  moves on to the next fire time — the occurrence is not fired again.
+- **`next` throws** while computing the following fire time: reported, and the next tick computes
+  it again.
+
 ---
 
 See also: [`ayepi-work.md`](./ayepi-work.md) (core API, groups, retries, "how it works")
