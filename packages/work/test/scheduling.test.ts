@@ -118,10 +118,11 @@ describe('WorkDelayError / runAt scheduling', () => {
     let pushes = 0;
     let acks = 0;
     const dead: string[] = [];
+    let body = envBody({ startAt: future, attempt: 1, retry: { attempts: 1 } });
     const q: Queue = {
-      // always hand back the same scheduled-but-not-due item (simulates a delay-capped backend)
-      push: () => void pushes++,
-      pop: () => [{ body: envBody({ startAt: future, attempt: 1, retry: { attempts: 1 } }), handle: 'h', attempt: 99 }],
+      // always hand back the latest scheduled-but-not-due message at once (simulates a delay-capped backend)
+      push: (b: string) => void (pushes++, (body = b)),
+      pop: () => [{ body, handle: 'h', attempt: 99 }],
       heartbeat: () => {},
       ack: () => void acks++,
       fail: () => {},

@@ -61,7 +61,10 @@ interface PulledWork {
 ```
 
 `pop` must **reclaim** items whose lease expired (redelivery, incrementing `attempt`)
-before leasing fresh visible ones. `ack`/`heartbeat`/`fail` should be **token-gated**: a
+before leasing fresh visible ones. `attempt` is `1` only on a body's first receive: the engine
+relies on it to skip the live-delivery read for a first delivery (see
+[Retry & reschedule handoff](#retry--reschedule-handoff)); a count that reads `1` on a
+redelivery only weakens that guard to plain at-least-once. `ack`/`heartbeat`/`fail` should be **token-gated**: a
 stale worker whose lease lapsed must not ack work another worker now owns.
 
 `fail(pulled, delay)` is also the engine's **put-back primitive**: the loop uses it to
@@ -325,6 +328,47 @@ The worker loop asks every relevant doer (and batcher) `available()`, pulls up t
 many (capped at `POLL_BATCH_CAP = 512`), and routes each item. If a doer is saturated, the
 item is `fail`ed back with a `pollInterval` delay to retry shortly or elsewhere.
 
+### Retry & reschedule handoff
+
+A retry (`attempt + 1`) and a reschedule (`WorkDelayError`, an `onFailure` delay, an early
+arrival) move the item onto a **fresh message**, so the backend's per-message receive count
+resets. Each re-pushed envelope carries `seq` (1, 2, … per handoff within the item's life) and a
+random `token`; the store key `live:<id>:<queueAt>` holds `<seq>:<token>` of the live delivery
+(absent while the first delivery is live — the first enqueue writes nothing extra). A handoff from
+a leased delivery runs in this order:
+
+1. write the item's `pending` state and **push** the successor (`seq + 1`, fresh token);
+2. **commit**: `set live:<id>:<queueAt> = <seq + 1>:<token>`;
+3. **ack** the current delivery.
+
+On each pop the engine compares the delivery with the live key before anything else: an older
+`seq` (or the same `seq` with another token) is **stale** and is acked without running; a newer
+`seq` is a successor whose commit has not landed — it is put back (`fail`, `pollInterval`) to
+wait, and dropped once the item's life has ended. Every crash window ends with exactly one
+delivery that runs:
+
+| Crash / failure point | Current delivery | Successor | Runs |
+| --- | --- | --- | --- |
+| before the push (state write or push fails) | handed back (`fail`) or redelivered; still live | never pushed | the current one, again |
+| after the push, before the commit | handed back or redelivered; still live | waits, then dropped once the rerun hands off (same `seq`, other token) or ends | the current one, again |
+| after the commit, before the ack (or the ack fails) | redelivered later, stale → dropped | live | the successor |
+| after the ack | gone | live | the successor |
+| successor popped while the commit is in flight | — | waits one `pollInterval`, then live | the successor |
+
+A failing push or commit hands the current delivery back with the retry's delay and rejects the
+failure routing (reported via `onError`, `'queue'`); a failing ack is reported and left to the
+guard. Costs: a handoff adds one store `set` (the commit); a pop of a re-pushed or redelivered
+message adds one store `get` (the live key); the first delivery on its first receive (the hot path)
+adds nothing.
+
+Other paths that move or drop a message keep the safe order already: a dead-letter or an expiry
+claims the end, writes the outcome and copies the body to the DLQ **before** acking; success and
+cancel record their outcome before acking; saturation, an `accept` decline and an unknown type
+put the same message back with `fail`. A DLQ redrive pushes the body onto its queue (a new life:
+fresh `queueAt`, `attempt` 1, no `seq`/`token`) **before** acking it off the DLQ, so a crash in
+between redrives it twice rather than losing it. A `skipQueue` item's first run has no delivery to
+hand off; its retry is a plain push.
+
 ### Multi-queue fair polling
 
 A work system can run several distinct `Queue` instances at once: the system default plus any
@@ -342,8 +386,10 @@ when a full round started nothing (only over-capacity or not-yet-due work was av
 
 When the engine pops an item, it first re-checks the item's `startAt`. If the item is still
 more than `SCHED_TOLERANCE = 1000` ms before its `startAt` — i.e. a backend that couldn't
-honor a long single delay handed it back early — the engine **puts it back** with
-`queue.fail(p, startAt - now)` instead of running it, and tries again later. This repeats
+honor a long single delay handed it back early — the engine **re-pushes it fresh** with a delay of
+`startAt - now` (the [handoff](#retry--reschedule-handoff): push, commit, ack) instead of running
+it, and tries again later. A fresh message rather than `fail` keeps the backend's receive count
+from growing, so its native redrive can't dead-letter a still-scheduled item. This repeats
 (each round-trip waits at most the backend's delay ceiling) until the item is finally due.
 
 This is what makes **far-future scheduling correct** on delay-capping backends. `runAt`
@@ -351,8 +397,8 @@ This is what makes **far-future scheduling correct** on delay-capping backends. 
 `startAt`; on a backend like SQS (which caps a single delay at 15 min and a visibility at
 12 h) a far-future item simply **bounces** — received early, re-deferred — every cap-length
 interval until due. A deferral (`WorkDelayError`) re-enqueues at the resolved `startAt`
-**without advancing `attempt`** and emits a `deferred` event; the early-arrival put-back is a
-plain `fail` (no event, no attempt change).
+**without advancing `attempt`** and emits a `deferred` event; the early-arrival re-push emits no
+event and keeps the attempt.
 
 ### Group open-counter + group-done
 
@@ -382,7 +428,8 @@ compare-and-set):
 - **Dependency fire-once** — `ctx.claim('dep:<key>:fired')` ensures dependents are queued
   once even under redelivery.
 - **Scheduler lease** — `sched:<name>:<second-bucket>` ensures one instance fires per cron
-  occurrence.
+  occurrence. A lease call that throws is retried on the next tick (up to `SCHED_LEASE_TTL` after
+  the occurrence, then it is skipped).
 - **Group-handled (orphan)** — `group-handled:<groupId>` ensures the
   `unhandledWorkGroup` hook fires at most once.
 

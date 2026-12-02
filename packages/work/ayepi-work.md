@@ -432,7 +432,14 @@ interface RetryOptions {
 ```
 
 A retry **re-enters the queue** as a fresh delivery (`attempt + 1`) after a backoff delay;
-on exhaustion the item is dead-lettered. Backoff per retry `attempt` (1 = first retry) is
+on exhaustion the item is dead-lettered. The fresh message is pushed **before** the current
+delivery is acked, and each re-pushed message carries a delivery token that is recorded in the
+store as the item's live delivery, so a crash or a failed queue/store call at any point neither
+loses the item nor runs its handler on two deliveries (an old delivery that comes back after its
+retry took over is dropped). A retry whose push or token write fails hands the current delivery
+back (visible again after the backoff delay) to run the attempt again, and reports the error via
+`onError` (`'queue'`). See
+[Retry & reschedule handoff](./ayepi-work-ports.md#retry--reschedule-handoff). Backoff per retry `attempt` (1 = first retry) is
 `min(base · factor^(attempt-1), max) · (1 − jitter · random())`.
 
 ```ts
@@ -662,8 +669,8 @@ interface WorkDelaySpec {
 }
 ```
 
-A deferral re-enqueues the item at the resolved time **without** advancing `attempt`, removes
-the current delivery, and emits a `deferred` event (`{ kind: 'deferred'; id; type; groupId;
+A deferral re-enqueues the item at the resolved time **without** advancing `attempt` (a fresh
+message pushed, then the current delivery acked — the same handoff as a retry), and emits a `deferred` event (`{ kind: 'deferred'; id; type; groupId;
 runAt; at }`). A **batch** handler throwing `WorkDelayError` defers **every** item in the
 batch. As with `runAt`, a far-future deferral is honored even on delay-capping backends via
 the engine's early-arrival re-defer.
@@ -821,7 +828,8 @@ Both hooks are wrapped so a throwing handler **never disrupts the engine**.
 mistaken for handler failures. `phase: 'commit'` is a failure while **recording a result the
 handler already produced** (the store/ack/pub-sub after success) — it's reported and **never
 retried** (retrying would duplicate the work). `phase: 'queue'` is a poll/routing error in the
-worker loop — it sleeps and continues. `phase: 'schedule'` is a schedule tick that failed
+worker loop — it sleeps and continues — or a retry/reschedule that could not re-enter the queue (the
+current delivery is handed back and runs again). `phase: 'schedule'` is a schedule tick that failed
 (the lease call, `run()`, the enqueue or a `next` function threw) — the schedule keeps ticking; see
 [scheduling](./ayepi-work-deps-schedule.md#how-scheduling-works-under-the-hood). A handler's **own** error is not routed here; it
 retries/dead-letters as usual. Off by default; a throwing `onError` is itself ignored.
@@ -957,7 +965,9 @@ algorithms, every tunable constant) lives in
 
 - **Delivery** — the `Queue` is a durable log: `pop` leases items under a **visibility
   timeout**, the engine **heartbeats** the lease (`visibility/3`), and a dead worker's lease
-  lapses so `pop` **reclaims** it (`attempt + 1`). Lease handles are token-gated.
+  lapses so `pop` **reclaims** it (`attempt + 1`). Lease handles are token-gated. A retry or
+  reschedule pushes the next message, records it as the item's live delivery, then acks the
+  current one; a delivery that is not the live one never runs.
 - **Groups** — each group keeps an atomic **open-work counter** (`Store.increment`); it hits
   `0` only after every descendant settles, which fires `group-done` + the orphan check.
 - **Distributed wait** — `.result()`/`.group()` races a `PubSub` subscription against a
@@ -978,8 +988,10 @@ algorithms, every tunable constant) lives in
   `{ final }`/`{ append }` result) — the type can't know which member it is, so treat it as
   a union and narrow, or use `.result()` for a precisely-typed single-item output. A work
   that returns `ctx.queue(...)` delegates, so its `.result()` is `void`.
-- **At-least-once semantics.** An item can be delivered more than once (lease expiry,
-  redelivery), so a handler may run more than once. Its **outcome** is recorded once (the first terminal
+- **At-least-once semantics.** An item can be delivered more than once (a lease that lapses while
+  its handler still runs, a crash after the handler finished but before its result was recorded), so
+  a handler may run more than once. A retry or reschedule never adds to that: the delivery it
+  replaces is dropped if it comes back. Its **outcome** is recorded once (the first terminal
   outcome wins), but its side effects are not: handlers should be **idempotent**, or guard side effects
   with `ctx.claim`.
 - **Cancelling a running item is cooperative.** The engine aborts `ctx.signal` and discards the result,

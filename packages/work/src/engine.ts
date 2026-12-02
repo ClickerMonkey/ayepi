@@ -93,6 +93,13 @@ interface Envelope {
   readonly parent?: string;
   /** When queued by a fired dependency, the ids this work depended on. */
   readonly dependents?: readonly string[];
+  /**
+   * Which delivery of this life the envelope is: absent on the first one, then 1, 2, … for each
+   * re-push (a retry or a reschedule) from a leased delivery. See `handoff` in {@link createWork}.
+   */
+  readonly seq?: number;
+  /** A random token naming this re-pushed delivery (with `seq`), recorded as the live delivery once committed. */
+  readonly token?: string;
 }
 
 /** What identifies one item's life and describes it in its state and events (a subset of the {@link Envelope}). */
@@ -393,13 +400,59 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
   const submitWork = (work: Work, groupId: string, options?: WorkInstanceOptions, meta?: { parent?: string; dependents?: readonly string[] }): Promise<void> =>
     submitQueued(work.id, work.type, work.input, groupId, resolveOptions(work.type, work.input, options), meta);
 
-  /** Re-enter the queue for a retry: a fresh delivery with `attempt + 1` and a recomputed `startAt`. */
-  const rePush = async (env: Envelope, delay: number): Promise<void> => {
-    const startAt = now() + delay;
-    const next: Envelope = { ...env, attempt: env.attempt + 1, startAt };
-    await setState({ id: env.id, type: env.type, status: 'pending', attempt: next.attempt, queueAt: env.queueAt, startAt, priority: env.priority, group: env.group }, env.groupId);
-    await pushEnvelope(next, delay);
+  /* ---- delivery handoff: a retry/reschedule moves the item onto a fresh message ---- */
+  /** The key holding the live re-pushed delivery (`<seq>:<token>`) of one item's life; absent while the first delivery is live. */
+  const liveKey = (env: Envelope): string => k(`live:${env.id}:${env.queueAt}`);
+
+  /**
+   * Move an item's life from its current delivery onto a fresh message `next` (a retry or a reschedule),
+   * pending again with `next`'s attempt/startAt. With a leased delivery `p` the order is:
+   *
+   * 1. push the successor, stamped `seq + 1` and a fresh token — it exists, but is not live yet;
+   * 2. commit: record `<seq + 1>:<token>` as the life's live delivery;
+   * 3. ack the current delivery.
+   *
+   * {@link deliveryGuard} runs only the live delivery: an older `seq` (or the same `seq` with another
+   * token) is dropped, and a newer one waits until it is committed. So a crash before step 2 leaves the
+   * current delivery live (it is redelivered and runs; the uncommitted successor waits, then is dropped
+   * once that run hands off or ends), and a crash after step 2 leaves only the successor runnable (the
+   * redelivered current one is dropped). A failing step 1 or 2 hands the current delivery back
+   * (`q.fail`, due after `delay`) and rethrows; a failing ack is reported (the guard drops the redelivery).
+   * Without a lease (a `skipQueue` first run) there is no current delivery: the message is just pushed.
+   */
+  const handoff = async (p: PulledWork | null, env: Envelope, q: Queue | null, next: Envelope, delay: number): Promise<void> => {
+    const seq = (env.seq ?? 0) + 1;
+    const successor: Envelope = p && q ? { ...next, seq, token: genId() } : next;
+    try {
+      await setState({ id: next.id, type: next.type, status: 'pending', attempt: next.attempt, queueAt: next.queueAt, startAt: next.startAt, priority: next.priority, group: next.group }, next.groupId);
+      await pushEnvelope(successor, delay); // 1. the successor exists (a pop before the commit waits)
+      if (p && q) {await port(() => Promise.resolve(store.set(liveKey(env), `${seq}:${successor.token}`, RESULT_TTL)));} // 2. commit
+    } catch (err) {
+      if (p && q) {await Promise.resolve(q.fail(p, delay)).catch(() => undefined);} // the current delivery stays live (a lapsed lease redelivers it anyway)
+      throw err;
+    }
+    if (p && q) {await port(() => Promise.resolve(q.ack(p))).catch((err: unknown) => report(err, 'queue'));} // 3. drop the superseded delivery
   };
+
+  /**
+   * Decide whether a leased delivery is the live one of its item's life (see {@link handoff}): `'run'` it,
+   * `'stale'` (superseded — drop it) or `'early'` (a successor whose handoff is not committed yet — retry
+   * shortly). The first delivery on its first receive cannot have been superseded (a handoff needs a run
+   * of it first), so it costs no store read.
+   */
+  const deliveryGuard = async (p: PulledWork, env: Envelope): Promise<'run' | 'stale' | 'early'> => {
+    if (env.seq === undefined && p.attempt <= 1) {return 'run';}
+    const live = await Promise.resolve(store.get(liveKey(env)));
+    const cut = live?.indexOf(':') ?? 0;
+    const [liveSeq, liveToken] = live === undefined ? [0, undefined] : [Number(live.slice(0, cut)), live.slice(cut + 1)];
+    const seq = env.seq ?? 0;
+    if (seq > liveSeq) {return 'early';}
+    return seq === liveSeq && env.token === liveToken ? 'run' : 'stale';
+  };
+
+  /** Re-enter the queue for a retry: a fresh delivery with `attempt + 1` and a recomputed `startAt`, via {@link handoff}. */
+  const rePush = (p: PulledWork | null, env: Envelope, q: Queue | null, delay: number): Promise<void> =>
+    handoff(p, env, q, { ...env, attempt: env.attempt + 1, startAt: now() + delay }, delay);
 
   const submitImpl = (a: Work | string, b?: unknown, c?: unknown): { id: string; type: string; groupId: string; ready: Promise<void> } => {
     const fromName = typeof a === 'string';
@@ -698,16 +751,13 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
 
   /**
    * Re-enqueue an item to become runnable at `startAt` **without advancing its attempt** — a
-   * reschedule, not a retry. It **acks the current delivery and pushes a fresh message**, so a
-   * backend's per-message delivery count (e.g. SQS `ApproximateReceiveCount`) **resets** — a
-   * scheduled item that bounces (re-deferred each poll until due) can never trip the backend's
-   * native redrive/DLQ. Returns the resolved `startAt`.
+   * reschedule, not a retry. It **pushes a fresh message, then acks the current delivery**
+   * ({@link handoff}), so a backend's per-message delivery count (e.g. SQS `ApproximateReceiveCount`)
+   * **resets** — a scheduled item that bounces (re-deferred each poll until due) can never trip the
+   * backend's native redrive/DLQ. Returns the resolved `startAt`.
    */
   const reschedule = async (p: PulledWork | null, env: Envelope, q: Queue | null, startAt: number): Promise<number> => {
-    const next: Envelope = { ...env, startAt }; // SAME attempt — a reschedule is not a failed delivery
-    await setState({ id: env.id, type: env.type, status: 'pending', attempt: env.attempt, queueAt: env.queueAt, startAt, priority: env.priority, group: env.group }, env.groupId);
-    if (p && q) {await port(() => Promise.resolve(q.ack(p)));} // remove the current delivery (it was leased)...
-    await pushEnvelope(next, Math.max(0, startAt - now())); // ...and re-enqueue a FRESH message (resets the backend receive count)
+    await handoff(p, env, q, { ...env, startAt }, Math.max(0, startAt - now())); // SAME attempt — a reschedule is not a failed delivery
     return startAt;
   };
 
@@ -807,8 +857,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
       }
       stats.retried(env.type);
       emit({ kind: 'failed', id: env.id, type: env.type, groupId: env.groupId, attempt: env.attempt, error: errString(err), willRetry: true, parent: env.parent, dependents: env.dependents, at: now() });
-      if (p && q) {await port(() => Promise.resolve(q.ack(p)));} // remove this delivery (if leased)...
-      await rePush(env, delay); // ...and re-enter the queue (attempt + 1) — retry = re-enqueue, durable + fleet-wide
+      await rePush(p, env, q, delay); // re-enter the queue (attempt + 1), then drop this delivery — retry = re-enqueue, durable + fleet-wide
     } else {
       await deadLetterItem(p, env, errString(err), q, runAt);
     }
@@ -940,8 +989,9 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
       } catch (err) {
         await running; // order the 'running' write before the terminal/deferred state
         const request = await cancelRequested(env.id);
-        if (request) {await cancelItem(p, env, q, request, runAt);}
-        else {await handleFailure(p, env, runAt, err, q);}
+        // the doer swallows a rejected task, so a routing error is reported here
+        if (request) {await cancelItem(p, env, q, request, runAt).catch((e: unknown) => report(e, 'commit'));}
+        else {await handleFailure(p, env, runAt, err, q).catch((e: unknown) => report(e, 'queue'));}
         return;
       }
       // cancelled while it ran: discard the result (queue no children) and end cancelled
@@ -961,7 +1011,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
         itemValue = ret.data.kind === 'result' ? ret.data.value : undefined; // `.result()` value (void for a queue/void root)
       } catch (err) {
         await running; // order the 'running' write before the terminal/deferred state
-        await handleFailure(p, env, runAt, err, q);
+        await handleFailure(p, env, runAt, err, q).catch((e: unknown) => report(e, 'queue'));
         return;
       }
       // the handler succeeded — recording that is best-effort: a store/ack/pub-sub error here must
@@ -1001,7 +1051,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
           }
           outputs = ran;
         } catch (err) {
-          await Promise.all(items.map((it) => handleFailure(it.p, it.env, runAt, err, it.q))); // each item routed independently (reschedule / dead-letter / retry)
+          await Promise.all(items.map((it) => handleFailure(it.p, it.env, runAt, err, it.q).catch((e: unknown) => report(e, 'queue')))); // each item routed independently (reschedule / dead-letter / retry)
           return;
         }
         // each item succeeded — its value is also a group contribution (last-to-finish). Best-effort: must not re-run the batch.
@@ -1071,6 +1121,17 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
       env = JSON.parse(p.body) as Envelope;
     } catch {
       await Promise.resolve(q.ack(p)); // unparseable — drop it
+      return false;
+    }
+
+    // a superseded delivery (its retry/reschedule took over) never runs; an uncommitted successor waits
+    const live = await deliveryGuard(p, env);
+    if (live === 'early' && (await Promise.resolve(store.get(endKey(env)))) === undefined) {
+      await Promise.resolve(q.fail(p, pollInterval));
+      return false;
+    }
+    if (live !== 'run') {
+      await port(() => Promise.resolve(q.ack(p))); // stale, or early in a life that already ended
       return false;
     }
 
@@ -1169,7 +1230,8 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
         continue;
       }
       const at = now();
-      const fresh: Envelope = { ...env, attempt: 1, queueAt: at, startAt: at }; // re-enter as new work with a full retry budget
+      const { seq: _seq, token: _token, ...body } = env;
+      const fresh: Envelope = { ...body, attempt: 1, queueAt: at, startAt: at }; // re-enter as new work (a first delivery) with a full retry budget
       try {
         await groupIncr(env.groupId, +1); // re-open a group hold so the re-run settles correctly
         try {

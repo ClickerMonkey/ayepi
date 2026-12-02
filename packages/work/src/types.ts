@@ -523,8 +523,9 @@ export interface WorkSystemOptions {
    * Observe a **non-critical** engine error that was swallowed to keep work flowing — so it
    * can't be mistaken for a handler failure. `phase` is `'commit'` (recording a result that
    * the handler **already produced** — the store/queue-ack/pub-sub after success; reported,
-   * **never retried**), `'queue'` (a poll/routing error in the worker loop; the loop sleeps
-   * and continues) or `'schedule'` (a schedule tick failed — the lease call, `run()`, the
+   * **never retried**), `'queue'` (a poll/routing error in the worker loop, or a retry/reschedule
+   * that could not re-enter the queue — the current delivery is handed back to run again; the loop
+   * sleeps and continues) or `'schedule'` (a schedule tick failed — the lease call, `run()`, the
    * enqueue or a `next` function threw; the schedule keeps ticking). A handler's own error is
    * **not** routed here — it retries/dead-letters as usual. Off by default; it must not throw —
    * if it does, the throw is ignored.
