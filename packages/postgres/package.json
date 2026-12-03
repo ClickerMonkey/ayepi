@@ -29,6 +29,16 @@
         "default": "./dist/index.cjs"
       }
     },
+    "./rate": {
+      "import": {
+        "types": "./dist/rate.d.ts",
+        "default": "./dist/rate.js"
+      },
+      "require": {
+        "types": "./dist/rate.d.cts",
+        "default": "./dist/rate.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "scripts": {

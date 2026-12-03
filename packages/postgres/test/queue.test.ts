@@ -55,6 +55,42 @@ describe('postgresQueue', () => {
     expect(await q.size()).toBe(0);
   });
 
+  it('reclaims a lapsed lease before leasing fresh items, even ones visible earlier', async () => {
+    const { q, c } = setup();
+    await q.push('leased');
+    await q.pop(1, 100); // its deadline is 1 000 100
+    c.advance(50);
+    await q.push('fresh'); // visible since 1 000 050, before the deadline
+    c.advance(50);
+    expect((await q.pop(1, 100)).map((p) => [p.body, p.attempt])).toEqual([['leased', 2]]);
+    expect((await q.pop(5, 100)).map((p) => [p.body, p.attempt])).toEqual([['fresh', 1]]);
+  });
+
+  it('a pop fills up with fresh items after the reclaimed ones', async () => {
+    const { q, c } = setup();
+    await q.push('a');
+    await q.push('b');
+    await q.pop(1, 100);
+    c.advance(100);
+    expect((await q.pop(5, 100)).map((p) => p.body)).toEqual(['a', 'b']);
+    expect(await q.pop(0, 100)).toEqual([]);
+  });
+
+  it('fractional delays and visibilities round up to whole milliseconds', async () => {
+    const { q, c } = setup();
+    await q.push('x', { delay: 10.3 });
+    c.advance(10);
+    expect(await q.pop(1, 0.4)).toEqual([]);
+    c.advance(1);
+    const [p] = await q.pop(1, 20.5); // deadline +21
+    await q.heartbeat(p!, 20.5);
+    await q.fail(p!, 5.5);
+    c.advance(5);
+    expect(await q.pop(1, 1)).toEqual([]);
+    c.advance(1);
+    expect((await q.pop(1, 1))[0]?.attempt).toBe(2);
+  });
+
   it('heartbeat extends the lease', async () => {
     const { q, c } = setup();
     await q.push('x');
@@ -141,6 +177,15 @@ describe('postgresQueue', () => {
     await expect(q.push('x')).rejects.toThrow();
     const { rows } = await pool.query(`SELECT to_regclass('${prefix}migrations') AS t`);
     expect(rows).toEqual([{ t: null }]); // the whole migration rolled back
+  });
+
+  it('a migration that fails part-way leaves nothing behind', async () => {
+    const prefix = fresh();
+    await pool.query(`CREATE TABLE ${prefix}queue_dead (id integer)`); // the last statement (an index on name) fails
+    const q = postgresQueue(pool, { prefix });
+    await expect(q.ready).rejects.toThrow();
+    const { rows } = await pool.query(`SELECT to_regclass('${prefix}queue') AS q, to_regclass('${prefix}migrations') AS m`);
+    expect(rows).toEqual([{ q: null, m: null }]); // the queue table from the first statement was rolled back too
   });
 
   it('migrates once: a second store on the same prefix finds the tables at the latest version', async () => {

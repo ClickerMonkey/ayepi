@@ -5,7 +5,8 @@
  */
 import { describe, it, expect, afterEach, inject } from 'vitest';
 import pg from 'pg';
-import { postgresPubSub, postgresQueue, postgresRateStore, postgresStore } from '../src/index';
+import { postgresPubSub, postgresQueue, postgresStore } from '../src/index';
+import { postgresRateStore } from '../src/rate';
 import { fresh, until, wait } from './helpers';
 
 let pools: pg.Pool[] = [];
@@ -82,6 +83,28 @@ describe('postgresQueue on a real server', () => {
     await wait(150);
     const got = (await Promise.all(queues.flatMap((q) => [q.pop(1, 10_000), q.pop(1, 10_000)]))).flat();
     expect(got.map((p) => p.attempt)).toEqual([2]);
+  });
+
+  it('reclaims lapsed leases before fresh items, each from its partial index', async () => {
+    const prefix = fresh();
+    const raw = replica();
+    const seen: { text: string; values?: unknown[] }[] = [];
+    const recording = { query: (text: string, values?: unknown[]) => (seen.push({ text, values }), raw.query(text, values)), connect: () => raw.connect() };
+    const q = postgresQueue(recording, { prefix });
+    await q.push('leased');
+    await q.pop(1, 200);
+    await wait(50);
+    await q.push('fresh');
+    await wait(200);
+    expect((await q.pop(1, 10_000)).map((p) => [p.body, p.attempt])).toEqual([['leased', 2]]);
+    await raw.query(`INSERT INTO ${prefix}queue (name, body, visible_at, created_at) SELECT 'default', 'b' || g, g, 0 FROM generate_series(1, 20000) AS g`);
+    await raw.query(`ANALYZE ${prefix}queue`);
+    const lease = seen.filter((x) => x.text.includes('FOR UPDATE SKIP LOCKED')).at(-1)!;
+    const plan = (await raw.query(`EXPLAIN ${lease.text}`, lease.values)).rows.map((r) => (r as Record<string, string>)['QUERY PLAN']).join('\n');
+    expect(plan).toContain(`${prefix}queue_leased`);
+    expect(plan).toContain(`${prefix}queue_ready`);
+    expect(plan).not.toMatch(/Seq Scan on/);
+    expect(plan).not.toMatch(/Sort/);
   });
 
   it('heartbeat extends the lease past its first deadline', async () => {
@@ -161,6 +184,17 @@ describe('postgresStore on a real server', () => {
     expect(await stores[1]!.get('expiring')).toMatch(/^w\d+$/);
   });
 
+  it('a key revived while sweeps run on other replicas always survives', async () => {
+    const prefix = fresh();
+    const stores = Array.from({ length: 3 }, () => postgresStore(replica(), { prefix }));
+    for (let i = 0; i < 20; i++) {
+      await stores[0]!.set(`k${i}`, 'old', 5);
+    }
+    await wait(20);
+    await Promise.all(Array.from({ length: 20 }, (_v, i) => [stores[1]!.sweep(), stores[2]!.set(`k${i}`, 'new', 60_000), stores[1]!.sweep()]).flat());
+    for (let i = 0; i < 20; i++) {expect(await stores[0]!.get(`k${i}`)).toBe('new');}
+  });
+
   it('ttl expiry is lazy for reads and swept on demand', async () => {
     const prefix = fresh();
     const s = postgresStore(replica(), { prefix });
@@ -218,7 +252,45 @@ describe('postgresPubSub on a real server', () => {
   });
 });
 
+describe('postgresPubSub catch-up on a real server', () => {
+  it('a backlog of more than one page published while the connection was down is delivered once each', async () => {
+    const prefix = fresh();
+    const a = pubsub(replica(), { prefix, listen: false });
+    const b = pubsub(replica(), { prefix, poll: 60_000 }); // no polling help: only the reconnect catch-up
+    const heard: string[] = [];
+    b.subscribe((m) => heard.push(m));
+    await wait(200);
+    const admin = replica(1);
+    await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1`, [`LISTEN "${prefix}pubsub"`]);
+    await Promise.all(Array.from({ length: 1300 }, (_v, i) => a.publish(`m${i}`)));
+    await until(() => heard.length >= 1300, 10_000);
+    await a.publish('live');
+    await until(() => heard.length === 1301);
+    await wait(200);
+    expect(heard).toHaveLength(1301);
+    expect(new Set(heard).size).toBe(1301);
+  });
+});
+
 describe('postgresRateStore on a real server', () => {
+  it('a key spelled like a window row queues on its base key lock', async () => {
+    const prefix = fresh();
+    const s = postgresRateStore(replica(), { prefix });
+    await s.ready;
+    const holder = await replica(1).connect();
+    await holder.query('BEGIN');
+    await holder.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`ayepi:rate:${prefix}:x`]);
+    let done = 0;
+    const hits = [s.consume('x', { limit: 5, window: 60_000, algorithm: 'sliding-window' }, Date.now(), 1), s.consume('x|0', { limit: 5, window: 60_000, algorithm: 'fixed-window' }, Date.now(), 1)]
+      .map((p) => p.then(() => void done++));
+    await wait(300);
+    expect(done).toBe(0); // both wait for the base key's lock
+    await holder.query('COMMIT');
+    holder.release();
+    await Promise.all(hits);
+    expect(done).toBe(2);
+  });
+
   it('admits exactly the limit under concurrent hits from several replicas', async () => {
     const prefix = fresh();
     const stores = Array.from({ length: 4 }, () => postgresRateStore(replica(), { prefix }));

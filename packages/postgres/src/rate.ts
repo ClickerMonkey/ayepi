@@ -5,21 +5,30 @@
  * empty cells to learn which rows it reads (they depend only on the key, rule and time), then, in one transaction
  * holding an advisory lock on the key, loads those rows, runs the algorithm on them and writes back what changed. So
  * every algorithm and weighted cost behaves exactly as in the in-memory store while the limit is shared by every
- * replica, and concurrent hits on one key queue instead of racing.
+ * replica, and concurrent hits on one key queue instead of racing. Imported from `@ayepi/postgres/rate`, so the
+ * main entry never loads `@ayepi/rate`.
+ *
+ * ```ts
+ * import { postgresRateStore } from '@ayepi/postgres/rate'
+ * ```
  *
  * @module
  */
 
 import { z } from 'zod';
-import { applyHit, type RateBucket, type RateCells, type RateCounter, type RateLimitResult, type RateLimitStore } from '@ayepi/rate';
+import { applyHit, bucketExpiry, counterExpiry, type RateBucket, type RateCells, type RateCounter, type RateLimitResult, type RateLimitStore } from '@ayepi/rate';
 import { every, Int8, LOCK, migrate, resolveOptions, started, transaction, type PgPool, type PostgresOptions, type PostgresReady } from './db';
+
+export type { PgPool, PostgresOptions, PostgresReady } from './db';
 
 /** Options for {@link postgresRateStore}. */
 export interface PostgresRateStoreOptions extends Omit<PostgresOptions, 'now'> {
   /** Delete rows no window can read any more once every this many hits (default 1000). */
   readonly sweepEvery?: number;
-  /** Drop a token bucket idle this long (ms, default 10 minutes); it would have refilled anyway. */
+  /** Keep an idle token bucket at least this long (ms, default 10 minutes); it is never dropped before it has refilled to full. */
   readonly idle?: number;
+  /** Observe a failed sweep (default: ignored). A sweep never fails the hit that triggered it. */
+  readonly onError?: (err: unknown) => void;
 }
 
 /** A {@link RateLimitStore} plus the migration it waits for. */
@@ -70,12 +79,16 @@ export function postgresRateStore(pool: PgPool, opts: PostgresRateStoreOptions =
   /* a key's own counter, and every sliding-window bucket of it (`<key>|<windowStart>`) */
   const dropCounters = `DELETE FROM ${ct} WHERE key = $1 OR left(key, length($1) + 1) = $1 || '|'`;
   const dropBucket = `DELETE FROM ${bt} WHERE key = $1`;
-  const lockName = (key: string): string => `ayepi:rate:${prefix}:${key}`;
+  /*
+   * The lock is on the base key (up to the first `|`): a sliding window keeps `<key>|<windowStart>` rows, so a hit on
+   * `x` and a hit on a key spelled `x|1000` touch the same row and must queue on the same lock.
+   */
+  const lockName = (key: string): string => `ayepi:rate:${prefix}:${key.split('|', 1)[0]}`;
   let clock = 0;
   const sweep = every(opts.sweepEvery ?? SWEEP_EVERY, async () => {
     await pool.query(`DELETE FROM ${ct} WHERE expires_at <= $1`, [clock]);
     await pool.query(`DELETE FROM ${bt} WHERE expires_at <= $1`, [clock]);
-  });
+  }, opts.onError ?? (() => {}));
 
   return {
     ready,
@@ -91,9 +104,9 @@ export function postgresRateStore(pool: PgPool, opts: PostgresRateStoreOptions =
         const buckets = cells(new Map((want.buckets.size ? (await c.query(readBuckets, [[...want.buckets]])).rows : [])
           .map((r) => BucketRow.parse(r)).map((r): [string, RateBucket] => [r.key, { tokens: r.tokens, ts: r.ts }])));
         const out = applyHit({ counters, buckets }, key, rule, now, cost);
-        /* a window's counter stays readable for one more window: the next sliding window weighs it */
-        for (const [k, v] of counters.dirty) {await c.query(writeCounter, [k, v.count, v.reset, v.reset + rule.window]);}
-        for (const [k, v] of buckets.dirty) {await c.query(writeBucket, [k, v.tokens, v.ts, v.ts + idle]);}
+        /* rows expire once no algorithm reads them: a counter one window after its window, a bucket once full again */
+        for (const [k, v] of counters.dirty) {await c.query(writeCounter, [k, v.count, v.reset, counterExpiry(v, rule)]);}
+        for (const [k, v] of buckets.dirty) {await c.query(writeBucket, [k, v.tokens, v.ts, bucketExpiry(v, rule, idle)]);}
         return out;
       });
       await sweep();

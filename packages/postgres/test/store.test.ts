@@ -82,6 +82,41 @@ describe('postgresStore', () => {
     expect(await s.setIfNotExists('k', 'w', 60_000)).toBe(false);
   });
 
+  it('a fractional ttl rounds up to whole milliseconds; increment takes whole numbers only', async () => {
+    const { s, c } = setup();
+    await s.set('t', 'v', 10.2);
+    c.advance(10);
+    expect(await s.get('t')).toBe('v'); // expires at 11
+    c.advance(1);
+    expect(await s.get('t')).toBeUndefined();
+    expect(await s.setIfNotExists('t', 'w', 0.5)).toBe(true);
+    expect(await s.increment('n', 3, 99.9)).toBe(3);
+    await expect(s.increment('n', 1.5)).rejects.toThrow(new TypeError('postgresStore.increment: by must be a safe integer, got 1.5'));
+    await expect(s.increment('n', Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow(TypeError);
+    expect(await s.get('n')).toBe('3');
+  });
+
+  it('a failed sweep is reported and the write goes through', async () => {
+    const errors: unknown[] = [];
+    const prefix = fresh();
+    const s = postgresStore(pool, { prefix, sweepEvery: 1, onError: (e) => errors.push(e) });
+    pool.fail(new RegExp(`DELETE FROM ${prefix}kv WHERE expires_at`));
+    await s.set('k', 'v');
+    expect(errors).toHaveLength(1);
+    expect(await s.get('k')).toBe('v');
+    const quiet = postgresStore(pool, { prefix, sweepEvery: 1 });
+    pool.fail(new RegExp(`DELETE FROM ${prefix}kv WHERE expires_at`));
+    expect(await quiet.increment('n', 1)).toBe(1); // the default onError ignores it
+  });
+
+  it('a key revived while the sweep runs survives it', async () => {
+    const { s, c } = setup();
+    await s.set('k', 'old', 10);
+    c.advance(10);
+    await Promise.all([s.sweep(), s.set('k', 'new', 1000), s.sweep()]);
+    expect(await s.get('k')).toBe('new');
+  });
+
   it('rejects every operation when the migration failed', async () => {
     const prefix = fresh();
     await pool.query(`CREATE TABLE ${prefix}kv (key text)`); // no expires_at: the index cannot be built

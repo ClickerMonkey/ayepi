@@ -233,6 +233,116 @@ describe('postgresPubSub', () => {
     ps.close();
   });
 
+  it('inlines bodies up to 7000 bytes in the notification and reads larger ones back, multibyte included', async () => {
+    const { prefix, a, b, heardB } = await pair();
+    await wait(50);
+    const bodies = ['a'.repeat(7000), 'a'.repeat(7001), 'é'.repeat(3500), 'é'.repeat(3501), '€'.repeat(2334)];
+    const from = pool.notifications.length;
+    for (const body of bodies) {await a.publish(body);}
+    await until(() => heardB.length === bodies.length);
+    expect(heardB).toEqual(bodies);
+    const payloads = pool.notifications.slice(from).filter((n) => n.channel === `${prefix}pubsub`).map((n) => n.payload!);
+    expect(payloads.map((p) => p.split(':').length === 3)).toEqual([true, false, true, false, false]); // '€' is 3 bytes: 7002
+    a.close();
+    b.close();
+  });
+
+  it('a notification ahead of unread rows reads every page up to its id', async () => {
+    const prefix = fresh();
+    const ps = postgresPubSub(pool, { prefix });
+    let heard = 0;
+    const baseline = pool.clients.length;
+    ps.subscribe(() => void heard++);
+    await until(() => pool.clients.length > baseline);
+    await wait(30);
+    await pool.query(`INSERT INTO ${prefix}pubsub (origin, body, at) SELECT 'e15e', 'm' || g, 0 FROM generate_series(1, 1234) AS g`); // no NOTIFY
+    const { rows } = await pool.query(`SELECT max(id)::integer AS id FROM ${prefix}pubsub`);
+    const top = (rows[0] as { id: number }).id;
+    pool.clients[baseline]!.emitter.emit('notification', { channel: `${prefix}pubsub`, payload: `${top}:e15e:m1234` });
+    await until(() => heard === 1234);
+    await wait(30);
+    expect(heard).toBe(1234);
+    ps.close();
+  });
+
+  it('a publish that commits late (an id stepped over) is delivered once, listening or polling', async () => {
+    for (const listen of [true, false]) {
+      const prefix = fresh();
+      const ps = postgresPubSub(pool, { prefix, listen, poll: 10 });
+      const other = postgresPubSub(pool, { prefix, listen: false });
+      const heard: string[] = [];
+      ps.subscribe((m) => heard.push(m));
+      await wait(50);
+      const late = Number(((await pool.query(`SELECT nextval('${prefix}pubsub_id_seq')::integer AS id`)).rows[0] as { id: number }).id); // allocated, not committed
+      await other.publish('after');
+      await until(() => heard.length === 1);
+      await pool.query(`INSERT INTO ${prefix}pubsub (id, origin, body, at) VALUES ($1, 'e15e', 'late', 0)`, [late]);
+      if (listen) {await pool.query(`SELECT pg_notify($1, $2)`, [`${prefix}pubsub`, `${late}:e15e:late`]);}
+      await until(() => heard.length === 2);
+      if (listen) {await pool.query(`SELECT pg_notify($1, $2)`, [`${prefix}pubsub`, `${late}:e15e:late`]);} // again: handled
+      await wait(50);
+      expect(heard).toEqual(['after', 'late']);
+      ps.close();
+    }
+  });
+
+  it('a late id whose body is too large is read back through the gap re-check', async () => {
+    const prefix = fresh();
+    const ps = postgresPubSub(pool, { prefix });
+    const other = postgresPubSub(pool, { prefix, listen: false });
+    const heard: string[] = [];
+    ps.subscribe((m) => heard.push(m));
+    await wait(50);
+    const late = Number(((await pool.query(`SELECT nextval('${prefix}pubsub_id_seq')::integer AS id`)).rows[0] as { id: number }).id);
+    await other.publish('after');
+    await until(() => heard.length === 1);
+    await pool.query(`INSERT INTO ${prefix}pubsub (id, origin, body, at) VALUES ($1, 'e15e', 'big', 0)`, [late]);
+    await pool.query(`SELECT pg_notify($1, $2)`, [`${prefix}pubsub`, `${late}:e15e`]);
+    await until(() => heard.length === 2);
+    expect(heard).toEqual(['after', 'big']);
+    ps.close();
+  });
+
+  it('forgets gaps past retention and beyond the newest 1024', async () => {
+    const prefix = fresh();
+    const ps = postgresPubSub(pool, { prefix, listen: false, poll: 10, retention: 100 });
+    const other = postgresPubSub(pool, { prefix, listen: false });
+    const heard: string[] = [];
+    ps.subscribe((m) => heard.push(m));
+    await wait(40);
+    const seq = `${prefix}pubsub_id_seq`;
+    await pool.query(`SELECT setval('${seq}', nextval('${seq}') + 1100)`); // 1101 ids stepped over
+    await other.publish('one');
+    await until(() => heard.length === 1);
+    await pool.query(`SELECT setval('${seq}', nextval('${seq}') + 5)`); // more gaps: the oldest are dropped
+    await other.publish('two');
+    await until(() => heard.length === 2);
+    const holes = pool.queries.filter((q) => q.text.includes('= ANY($1::bigint[])') && q.text.includes(`${prefix}pubsub`));
+    expect((holes.at(-1)!.values![0] as unknown[]).length).toBe(1024);
+    await wait(250); // past retention: no more re-checks
+    const before = pool.queries.length;
+    await wait(50);
+    expect(pool.queries.slice(before).some((q) => q.text.includes('= ANY($1::bigint[])') && q.text.includes(`${prefix}pubsub`))).toBe(false);
+    expect(heard).toEqual(['one', 'two']);
+    ps.close();
+  });
+
+  it('a failed prune is reported and the publish goes through', async () => {
+    const prefix = fresh();
+    const errors: unknown[] = [];
+    const ps = postgresPubSub(pool, { prefix, onError: (e) => errors.push(e) });
+    const quiet = postgresPubSub(pool, { prefix });
+    for (let i = 0; i < 99; i++) {await ps.publish(`m${i}`);}
+    pool.fail(new RegExp(`DELETE FROM ${prefix}pubsub`));
+    await ps.publish('hundredth');
+    expect(errors).toHaveLength(1);
+    const { rows } = await pool.query(`SELECT count(*)::integer AS n FROM ${prefix}pubsub`);
+    expect(rows).toEqual([{ n: 100 }]);
+    for (let i = 0; i < 99; i++) {await quiet.publish(`q${i}`);}
+    pool.fail(new RegExp(`DELETE FROM ${prefix}pubsub`));
+    await quiet.publish('swallowed'); // the default onError ignores it
+  });
+
   it('a failed migration rejects publish and reports to onError on subscribe', async () => {
     const prefix = fresh();
     await pool.query(`CREATE TABLE ${prefix}pubsub (id integer)`);

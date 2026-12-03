@@ -2,8 +2,8 @@
  * # @ayepi/postgres
  *
  * Postgres backends for ayepi, on a pool you create (a node-postgres `Pool`): the `@ayepi/work` ports
- * ({@link postgresQueue}, {@link postgresStore}, {@link postgresPubSub}, or all three as {@link postgresBackend}) and
- * an `@ayepi/rate` store ({@link postgresRateStore}). The application's own tables and every ayepi port can share
+ * ({@link postgresQueue}, {@link postgresStore}, {@link postgresPubSub}, or all three as {@link postgresBackend}).
+ * The `@ayepi/rate` store is at `@ayepi/postgres/rate`. The application's own tables and every ayepi port can share
  * one database; any number of replicas may use it at once.
  *
  * ```ts
@@ -34,8 +34,6 @@ export { postgresStore } from './store';
 export type { PostgresStore, PostgresStoreOptions } from './store';
 export { postgresPubSub } from './pubsub';
 export type { PostgresPubSub, PostgresPubSubOptions } from './pubsub';
-export { postgresRateStore } from './rate';
-export type { PostgresRateStore, PostgresRateStoreOptions } from './rate';
 
 /** Options for {@link postgresBackend}: the shared prefix and clock, and per-port options. */
 export interface PostgresBackendOptions extends PostgresOptions {

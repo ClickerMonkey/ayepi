@@ -67,8 +67,8 @@ describe('@ayepi/work on postgresBackend (two replicas, real server)', () => {
       return ctx.void();
     });
     const ba = replica(prefix);
-    const a = createWork({ ...ba, work: [step, finalize] as const, ...fast, retry: { attempts: 3, base: 5, jitter: 0 } });
-    const b = createWork({ ...replica(prefix), work: [step, finalize] as const, ...fast, retry: { attempts: 3, base: 5, jitter: 0 } });
+    const a = createWork({ ...ba, work: [step, finalize] as const, ...fast, retry: { attempts: 3, base: 5, jitter: 0.5 } }); // jitter: fractional delays
+    const b = createWork({ ...replica(prefix), work: [step, finalize] as const, ...fast, retry: { attempts: 3, base: 5, jitter: 0.5 } });
     try {
       const handles = Array.from({ length: 40 }, (_v, n) => a.enqueue(step({ n })));
       expect(await Promise.all(handles.map((h) => h.result()))).toEqual(Array.from({ length: 40 }, (_v, n) => n));

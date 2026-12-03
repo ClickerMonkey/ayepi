@@ -36,6 +36,10 @@ export interface LitePool extends PgPool {
   failConnects(n: number): void;
   /** Delay every `connect()` this long (ms). */
   connectDelay: number;
+  /** Every notification the database sent, in order. */
+  readonly notifications: PgNotification[];
+  /** Every query run (pool or client), in order. */
+  readonly queries: { readonly text: string; readonly values?: unknown[] }[];
   close(): Promise<void>;
 }
 
@@ -49,12 +53,16 @@ export async function litePool(): Promise<LitePool> {
   const clients: FakeClient[] = [];
   const listening = new Map<FakeClient, Set<string>>();
   let connectFailures = 0;
+  const notifications: PgNotification[] = [];
+  const queries: { text: string; values?: unknown[] }[] = [];
   await db.onNotification((channel, payload) => {
+    notifications.push({ channel, payload });
     for (const [c, chans] of listening) {
       if (!c.released && chans.has(channel)) {c.emitter.emit('notification', { channel, payload } satisfies PgNotification);}
     }
   });
   const exec = async (text: string, values?: unknown[]): Promise<PgResult> => {
+    queries.push({ text, values });
     const i = faults.findIndex((f) => f.match.test(text));
     if (i >= 0) {throw faults.splice(i, 1)[0]!.error;}
     const r = await db.query(text, values);
@@ -66,6 +74,8 @@ export async function litePool(): Promise<LitePool> {
     fail: (match, error = new Error(`injected: ${match}`)) => void faults.push({ match, error }),
     failConnects: (n) => void (connectFailures = n),
     connectDelay: 0,
+    notifications,
+    queries,
     async query(text, values) {
       const release = await lock.acquire();
       try {

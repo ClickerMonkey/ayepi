@@ -4,9 +4,11 @@
  * Fans a message out to every subscriber in this process at once, and to every other process through the database:
  * a publish writes the message to a table and sends `NOTIFY` on the prefix's channel in the same statement. While
  * someone is subscribed, one pooled connection `LISTEN`s and delivers each notification; a message too large for a
- * notification payload is read back from the table by id. If the listening connection drops, the subscriber polls
- * the table instead, reconnects with backoff, and catches up on what it missed before listening again. Pub/sub is
- * best-effort for the work engine (waiters also poll the store), so a message older than `retention` is dropped.
+ * notification payload, or one that arrives ahead of rows not read yet, is read from the table. If the listening
+ * connection drops, the subscriber polls the table instead, reconnects with backoff, and catches up on what it missed
+ * before listening again. Ids a read steps over (publishes that commit late) are re-checked until they appear, so
+ * each message is delivered once. Pub/sub is best-effort for the work engine (waiters also poll the store), so a
+ * message older than `retention` is dropped.
  *
  * @module
  */
@@ -28,7 +30,7 @@ export interface PostgresPubSubOptions extends PostgresOptions {
   readonly retention?: number;
   /** Longest wait between reconnect attempts of the listening connection (ms, default 5 000; the first is 100). */
   readonly maxBackoff?: number;
-  /** Observe a failed listen, reconnect or poll (they are retried; nothing is thrown to subscribers). */
+  /** Observe a failed listen, reconnect, poll or prune (they are retried; none fails a publish or reaches subscribers). */
   readonly onError?: (err: unknown) => void;
 }
 
@@ -45,12 +47,12 @@ const PRUNE_EVERY = 100;
 const MIN_BACKOFF = 100;
 const MAX_BACKOFF = 5_000;
 const READ_LIMIT = 500;
-const SEEN = 1024;
+/** At most this many skipped ids are remembered (and re-checked) at once. */
+const GAPS = 1024;
 /** Bodies up to this many bytes ride in the notification (Postgres caps a payload just under 8000 bytes). */
 const INLINE_BYTES = 7000;
 const MessageRow = z.object({ id: Int8, origin: z.string(), body: z.string() });
 const MaxRow = z.object({ id: Int8 });
-const BodyRow = z.object({ body: z.string() });
 /** `<id>:<origin>` or `<id>:<origin>:<body>`. */
 const PAYLOAD = /^(\d+):([0-9a-f-]+)(?::([\s\S]*))?$/;
 
@@ -71,29 +73,25 @@ export function postgresPubSub(pool: PgPool, opts: PostgresPubSubOptions = {}): 
   ]]));
   const insert = `WITH m AS (INSERT INTO ${t} (origin, body, at) VALUES ($2::text, $3::text, ${NOW}) RETURNING id)
     SELECT pg_notify($4, m.id::text || ':' || $2::text || CASE WHEN octet_length($3::text) <= ${INLINE_BYTES} THEN ':' || $3::text ELSE '' END) FROM m`;
-  const since = `SELECT id, origin, body FROM ${t} WHERE id > $1 ORDER BY id LIMIT ${READ_LIMIT}`;
-  const one = `SELECT body FROM ${t} WHERE id = $1`;
+  /* rows past the cursor, up to an optional bound */
+  const since = `SELECT id, origin, body FROM ${t} WHERE id > $1 AND ($2::bigint IS NULL OR id <= $2::bigint) ORDER BY id LIMIT ${READ_LIMIT}`;
+  const holes = `SELECT id, origin, body FROM ${t} WHERE id = ANY($1::bigint[]) ORDER BY id`;
   const last = `SELECT coalesce(max(id), 0) AS id FROM ${t}`;
   const purge = `DELETE FROM ${t} WHERE at < ${NOW} - $2::bigint`;
-  const prune = every(PRUNE_EVERY, () => pool.query(purge, [clock(), retention]));
+  const prune = every(PRUNE_EVERY, () => pool.query(purge, [clock(), retention]), onError);
 
   const listeners = new Set<(message: string) => void>();
   const deliver = (message: string): void => {
     for (const l of [...listeners]) {l(message);} // copy: a listener may unsubscribe mid-dispatch
   };
-  /** Ids already delivered (or skipped), so a message read by a poll and then notified is delivered once. */
-  const seen = new Set<number>();
-  const remember = (id: number): void => {
-    seen.add(id);
-    if (seen.size > SEEN) {seen.delete(seen.values().next().value as number);} // internal cast: the set is non-empty
-  };
-  /** Whether a notified id is undelivered (a catch-up read may have delivered it first), remembering it. */
-  const fresh = (id: number): boolean => {
-    if (seen.has(id)) {return false;}
-    remember(id);
-    return true;
-  };
+  /**
+   * Every id up to `cursor` has been handled, except the `gaps`: ids a read stepped over because they were not
+   * committed (a publish that commits late, or one that rolled back). A gap is delivered once if its row appears (by
+   * its own notification, or by a later read re-checking the gaps), and forgotten after `retention` or when more
+   * than `GAPS` are open (oldest first).
+   */
   let cursor = 0;
+  const gaps = new Map<number, number>();
   let active = false;
   let client: PgClient | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -104,30 +102,48 @@ export function postgresPubSub(pool: PgPool, opts: PostgresPubSubOptions = {}): 
   const enqueue = (step: () => Promise<void>): void => {
     chain = chain.then(step).catch(onError);
   };
-
-  /** Deliver every stored message newer than the cursor that this process has not delivered. */
-  const read = async (): Promise<void> => {
-    for (const raw of (await pool.query(since, [cursor])).rows) {
-      const row = MessageRow.parse(raw);
+  const openGap = (id: number): void => {
+    gaps.set(id, Date.now());
+    if (gaps.size > GAPS) {gaps.delete(gaps.keys().next().value as number);} // internal cast: the map is non-empty
+  };
+  /** Handle one stored row: advance past it (opening gaps for skipped ids) or close its gap, then deliver it. */
+  const take = (row: z.infer<typeof MessageRow>): void => {
+    if (row.id > cursor) {
+      for (let g = Math.max(cursor + 1, row.id - GAPS); g < row.id; g++) {openGap(g);}
       cursor = row.id;
-      remember(row.id);
-      if (row.origin !== origin) {deliver(row.body);} // this process delivered its own already
+    } else {gaps.delete(row.id);}
+    if (row.origin !== origin) {deliver(row.body);} // this process delivered its own at publish
+  };
+  /** Re-check the open gaps, then read every row past the cursor (up to `upTo`), page by page. */
+  const read = async (upTo: number | null = null): Promise<void> => {
+    const stale = Date.now() - retention;
+    for (const [id, at] of gaps) {if (at < stale) {gaps.delete(id);}}
+    if (gaps.size > 0) {
+      for (const raw of (await pool.query(holes, [[...gaps.keys()]])).rows) {take(MessageRow.parse(raw));}
+    }
+    for (;;) {
+      const { rows } = await pool.query(since, [cursor, upTo]);
+      for (const raw of rows) {take(MessageRow.parse(raw));}
+      if (rows.length < READ_LIMIT) {return;}
     }
   };
+  /**
+   * A notification for the next id (or an open gap) carrying its body is delivered as is. Anything else — a body too
+   * large to ride along, or an id past the next one (rows in between not read yet) — reads the table up to its id.
+   */
   const notified = async (n: PgNotification): Promise<void> => {
     const m = PAYLOAD.exec(n.payload ?? '');
     if (!m) {return;} // not one of ours
     const id = Number(m[1]);
-    cursor = Math.max(cursor, id);
-    if (!fresh(id) || m[2] === origin) {return;}
-    if (m[3] !== undefined) {return deliver(m[3]);}
-    const row = BodyRow.safeParse((await pool.query(one, [id])).rows[0]); // too large to ride along: read it back
-    if (row.success) {deliver(row.data.body);}
+    const body = m[3];
+    if (id <= cursor && !gaps.has(id)) {return;} // handled already
+    if (body === undefined || id > cursor + 1) {return read(id);}
+    take({ id, origin: m[2]!, body });
   };
 
   const startPolling = (): void => {
     if (pollTimer) {return;}
-    pollTimer = setInterval(() => enqueue(read), interval);
+    pollTimer = setInterval(() => enqueue(() => read()), interval);
     pollTimer.unref?.();
   };
   const stopPolling = (): void => {
@@ -183,6 +199,7 @@ export function postgresPubSub(pool: PgPool, opts: PostgresPubSubOptions = {}): 
     active = true;
     enqueue(async () => {
       await ready;
+      gaps.clear();
       cursor = MaxRow.parse((await pool.query(last)).rows[0]).id; // only messages published while someone listens
     });
     if (listen) {enqueue(connect);}

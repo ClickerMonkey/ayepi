@@ -135,10 +135,21 @@ export function started(fn: () => Promise<void>): Promise<void> {
   return p;
 }
 
-/** Calls a function once every `count` calls (amortized cleanup). */
-export function every(count: number, fn: () => Promise<unknown>): () => Promise<void> {
+/**
+ * Calls `fn` once every `count` calls (amortized housekeeping such as a sweep). A failure goes to `onError` and never
+ * fails the operation that triggered it.
+ */
+export function every(count: number, fn: () => Promise<unknown>, onError: (err: unknown) => void): () => Promise<void> {
   let n = 0;
   return async () => {
-    if (++n % count === 0) {await fn();}
+    if (++n % count !== 0) {return;}
+    try {
+      await fn();
+    } catch (err) {
+      onError(err);
+    }
   };
 }
+
+/** A duration in whole milliseconds for a `bigint` column: fractions (a jittered backoff) round up, negatives to 0. */
+export const ms = (duration: number): number => Math.max(0, Math.ceil(duration));

@@ -20,9 +20,10 @@ other service for its queues, claims, counters, wake-ups and rate limits.
 | `postgresStore(pool, opts?)` | `@ayepi/work` `Store` (TTL, atomic `setIfNotExists`, atomic `increment`) | `<prefix>kv` |
 | `postgresPubSub(pool, opts?)` | `@ayepi/work` `PubSub` (`LISTEN`/`NOTIFY`, polling fallback) | `<prefix>pubsub` |
 | `postgresBackend(pool, opts?)` | all three work ports, to spread into `createWork` | the above |
-| `postgresRateStore(pool, opts?)` | `@ayepi/rate` `RateLimitStore` (every algorithm, weighted costs) | `<prefix>rate_counter`, `<prefix>rate_bucket` |
+| `postgresRateStore(pool, opts?)` from `@ayepi/postgres/rate` | `@ayepi/rate` `RateLimitStore` (every algorithm, weighted costs) | `<prefix>rate_counter`, `<prefix>rate_bucket` |
 
-Every store also keeps `<prefix>migrations` (see [Schema and migrations](#schema-and-migrations)).
+Every store also keeps `<prefix>migrations` (see [Schema and migrations](#schema-and-migrations)). The rate store
+is a separate entry, `@ayepi/postgres/rate`, so the main entry never loads `@ayepi/rate` (an optional peer).
 
 ```sh
 pnpm add @ayepi/postgres pg zod
@@ -33,7 +34,8 @@ pnpm add @ayepi/postgres pg zod
 import pg from 'pg'
 import { createWork, defineWork } from '@ayepi/work'
 import { limiter } from '@ayepi/rate'
-import { postgresBackend, postgresRateStore } from '@ayepi/postgres'
+import { postgresBackend } from '@ayepi/postgres'
+import { postgresRateStore } from '@ayepi/postgres/rate'
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 20 })
 pool.on('error', (err) => log.warn('idle postgres client failed', err))   // pg requires a handler
@@ -115,29 +117,42 @@ interface PostgresQueue extends Queue {   // every operation returns a promise
 ```
 
 One row per item: `visible_at` (epoch ms), `lease_token`, `attempt` (receives so far), `dedupe_key`. An item is
-visible when `visible_at` has passed. Leasing moves `visible_at` to the lease deadline, so a lapsed lease needs no
-reclaim step: the item is simply visible again.
+visible when `visible_at` has passed. Leasing moves `visible_at` to the lease deadline, so a lapsed lease is an
+item with a token whose `visible_at` has passed. Two partial indexes on `(name, visible_at, id)` — one for leased
+rows, one for unleased rows — serve the lease statement without a sort or a table scan (`<clock>` is the statement's
+time, see `now` above):
 
 ```sql
-WITH picked AS MATERIALIZED (
-  SELECT id FROM <prefix>queue WHERE name = $2 AND visible_at <= now
-  ORDER BY visible_at, id LIMIT $3 FOR UPDATE SKIP LOCKED)
-UPDATE <prefix>queue AS q SET lease_token = $4, visible_at = now + visibility, attempt = q.attempt + 1
-FROM picked WHERE q.id = picked.id RETURNING q.id, q.body, q.attempt
+WITH reclaim AS MATERIALIZED (            -- lapsed leases: redelivered first
+  SELECT id FROM <prefix>queue WHERE name = $2 AND lease_token IS NOT NULL AND visible_at <= <clock>
+  ORDER BY visible_at, id LIMIT $3 FOR UPDATE SKIP LOCKED),
+ready AS MATERIALIZED (                   -- then fresh or failed-back items, for the rest of the batch
+  SELECT id FROM <prefix>queue WHERE name = $2 AND lease_token IS NULL AND visible_at <= <clock>
+  ORDER BY visible_at, id LIMIT greatest($3 - (SELECT count(*) FROM reclaim), 0) FOR UPDATE SKIP LOCKED)
+UPDATE <prefix>queue AS q SET lease_token = $4, visible_at = <clock> + visibility, attempt = q.attempt + 1
+WHERE q.id = ANY(ARRAY(SELECT id FROM reclaim UNION ALL SELECT id FROM ready))
+RETURNING q.id, q.body, q.attempt
 ```
 
 - `push(body, { delay?, dedupeKey? })` — visible after `delay`. A non-empty `dedupeKey` collapses pushes while the
   first is in the queue (a partial unique index on `(name, dedupe_key)`); once it is acked the key is free.
-- `pop(max, visibility)` — the statement above: concurrent workers in any replica skip each other's locked rows,
-  so no item is leased twice and nobody waits. Fresh items, items failed back and items whose lease lapsed are all
-  picked the same way, oldest deadline first; results are returned oldest first. `attempt` is the receive count:
-  `1` on the first receive, `+1` on every redelivery and every receive after a `fail`, which is what the engine's
-  [retry handoff](./ayepi-work-ports.md#retry--reschedule-handoff) live-delivery guard relies on.
-- `heartbeat(pulled, visibility)` moves the deadline to `now + visibility`; `ack` deletes the row; `fail(pulled,
-  delay?)` clears the token and makes it visible after `delay`. All three match on `id` **and** `lease_token`: once
-  another worker has leased the item, a stale holder's call changes nothing. (A holder whose lease lapsed but was
-  not yet re-leased matches too, as on any visibility-timeout queue.) A handle this queue did not issue is ignored.
-- `deadLetter(body, error)` writes to `<prefix>queue_dead`; `dead(limit?)` reads it back.
+- `pop(max, visibility)` — the statement above. As the port contract asks, items whose lease lapsed are
+  **reclaimed before** fresh ones are leased (each group oldest deadline first); concurrent workers in any replica
+  skip each other's locked rows, so no item is leased twice and nobody waits. Results are returned in id order.
+  `attempt` is the receive count: `1` on the first receive, `+1` on every redelivery and every receive after a
+  `fail`, which is what the engine's [retry handoff](./ayepi-work-ports.md#retry--reschedule-handoff) live-delivery
+  guard relies on.
+- `heartbeat(pulled, visibility)` moves the deadline to the clock plus `visibility`; `ack` deletes the row;
+  `fail(pulled, delay?)` clears the token and makes it visible after `delay`. All three match on `id` **and**
+  `lease_token`: once another worker has leased the item, a stale holder's call changes nothing. (A holder whose
+  lease lapsed but was not yet re-leased matches too, as on any visibility-timeout queue.) A handle this queue did not
+  issue is ignored.
+- Durations (`delay`, `visibility`) are whole milliseconds in the database: a fraction (a jittered backoff) rounds
+  up, a negative value counts as 0.
+- `deadLetter(body, error)` writes to `<prefix>queue_dead`; `dead(limit?)` reads it back. Dead-lettering and the ack
+  that removes the item are two statements: if the ack fails (or the worker dies between them), the item is
+  redelivered and may be dead-lettered a second time. That is at-least-once; consumers of `queue_dead` should
+  tolerate duplicates.
 - Give a work type its own queue by name: `defineWork('ingest', h, { queue: postgresQueue(pool, { name: 'bulk' }) })`.
   Named queues share the tables and never see each other's items.
 
@@ -147,23 +162,27 @@ FROM picked WHERE q.id = picked.id RETURNING q.id, q.body, q.attempt
 function postgresStore(pool: PgPool, opts?: PostgresStoreOptions): PostgresStore
 
 interface PostgresStoreOptions extends PostgresOptions {
-  readonly sweepEvery?: number   // delete expired keys every N writes (default 1000)
+  readonly sweepEvery?: number                 // delete expired keys every N writes (default 1000)
+  readonly onError?: (err: unknown) => void    // a failed sweep (default: ignored)
 }
 
 interface PostgresStore extends Store {   // every operation returns a promise
   readonly ready: Promise<void>
-  sweep(): Promise<number>               // delete every expired key now; resolves to the count
+  sweep(): Promise<number>               // delete every expired key; resolves to the count
 }
 ```
 
 - `get` never returns an expired key (lazy expiry). `set(key, value, ttl?)` overwrites; no `ttl` (or `0`) keeps the
-  key until it is deleted.
+  key until it is deleted. A fractional `ttl` rounds up to whole milliseconds.
 - `setIfNotExists(key, value, ttl?)` is one `INSERT … ON CONFLICT (key) DO UPDATE … WHERE <the key expired>`: it
   inserts, or takes over an **expired** key. A concurrent claimant blocks on the row, then re-checks the condition
   against the winner's committed row, so exactly one caller wins across every replica.
 - `increment(key, by, ttl?)` is one `INSERT … ON CONFLICT DO UPDATE … RETURNING` on a `bigint` value: every
-  concurrent increment counts, an expired key counts from 0, and a given `ttl` restarts with every increment.
-- Expired rows are deleted before every `sweepEvery`-th write, or by `sweep()` (for example on a timer).
+  concurrent increment counts, an expired key counts from 0, and a given `ttl` restarts with every increment. `by`
+  must be a safe integer; anything else rejects with a `TypeError` before touching the database.
+- Expired rows are deleted before every `sweepEvery`-th write, or by `sweep()` (for example on a timer). A sweep
+  deletes only rows that are expired when it reaches them: a key revived concurrently (by `set` or a claim) is
+  skipped. A failed sweep goes to `onError` and never fails the write that triggered it.
 
 ## `postgresPubSub`
 
@@ -175,7 +194,7 @@ interface PostgresPubSubOptions extends PostgresOptions {
   readonly poll?: number           // poll interval when not listening, or while reconnecting (ms, default 250)
   readonly retention?: number      // keep messages this long for pollers and catch-up (ms, default 60 000)
   readonly maxBackoff?: number     // longest wait between reconnects (ms, default 5 000; the first is 100)
-  readonly onError?: (err: unknown) => void   // a failed listen, reconnect or poll (all retried)
+  readonly onError?: (err: unknown) => void   // a failed listen, reconnect, poll or prune (all retried)
 }
 
 interface PostgresPubSub extends PubSub {
@@ -186,38 +205,55 @@ interface PostgresPubSub extends PubSub {
 ```
 
 - **Publish** is one statement: insert the message into `<prefix>pubsub` and `pg_notify('<prefix>pubsub',
-  '<id>:<origin>[:<body>]')`. Bodies up to 7000 bytes ride in the notification; a larger body (Postgres caps a
-  payload just under 8000 bytes) is sent as `<id>:<origin>` and read back from the table by id. This process's
-  subscribers hear the message at once; other replicas hear it on commit.
+  '<id>:<origin>[:<body>]')`. Bodies up to 7000 bytes (UTF-8 bytes, not characters) ride in the notification; a
+  larger body (Postgres caps a payload just under 8000 bytes) is sent as `<id>:<origin>` and read from the table.
+  This process's subscribers hear the message at once; other replicas hear it on commit. Old messages are pruned
+  before every 100th publish; a failed prune goes to `onError` and never fails the publish.
 - **Listening** runs while someone is subscribed: one client checked out of the pool runs `LISTEN`, and a
   subscriber hears only messages published while someone listened. Its own messages come back as notifications
   and are skipped (each instance has a random origin). The last unsubscribe (or `close`) closes that connection.
+- **The cursor.** Each instance keeps the highest id it has handled. A notification for the next id carrying its
+  body is delivered as is. A notification without a body, or for an id past the next one (rows in between not read
+  yet), reads the table from the cursor up to that id, page by page (500 rows each), so nothing in between is
+  stepped over.
 - **Reconnect.** If the listening connection errors or ends (a restart, a failover, `pg_terminate_backend`), the
   instance polls the table every `poll` ms and reconnects with backoff (100 ms doubling to `maxBackoff`). Once
-  `LISTEN` succeeds it stops polling and reads every row past the last id it saw, so messages published while it was
-  down are delivered, each once (delivered ids are remembered).
+  `LISTEN` succeeds it stops polling and reads every row past its cursor, page by page, so a backlog of any size
+  published while it was down is delivered, each message once.
+- **Late commits.** Ids come from a sequence at insert time, so a publish can commit after one with a higher id.
+  When a read steps over an id that is not visible yet, the id is remembered as a **gap**:
+  - while listening, the late message's own notification delivers it when it commits;
+  - while polling (connection down, or `listen: false`), every poll re-checks the open gaps and delivers any that
+    appeared;
+  - either way it is delivered once, and a gap is closed when delivered.
+  A gap is forgotten after `retention`, and at most the 1024 newest gaps are kept (an id that never commits — a
+  rolled-back publish — is a gap too). A late message is missed only if it commits after its gap was forgotten:
+  later than `retention`, or behind more than 1024 newer gaps.
 - **`listen: false`** polls the table only — for a pool behind a transaction-mode connection pooler (PgBouncer),
   which cannot hold a `LISTEN`.
-- Messages older than `retention` are deleted every 100 publishes. Pub/sub is best-effort for `@ayepi/work`
-  (waiters also poll the store), so a lost message only delays a wake-up.
+- Pub/sub is best-effort for `@ayepi/work` (waiters also poll the store): a message older than `retention` is gone,
+  and a lost message only delays a wake-up.
 
 ## `postgresBackend`
 
 ```ts
 function postgresBackend(pool: PgPool, opts?: PostgresBackendOptions): PostgresBackend
-// opts: { prefix?, now?, queue?: { name? }, store?: { sweepEvery? }, pubsub?: { listen?, poll?, retention?, maxBackoff?, onError? } }
+// opts: { prefix?, now?, queue?: { name? }, store?: { sweepEvery?, onError? }, pubsub?: { listen?, poll?, retention?, maxBackoff?, onError? } }
 // → { queue: PostgresQueue; store: PostgresStore; pubsub: PostgresPubSub; ready: Promise<void> }
 ```
 
 ## `postgresRateStore`
 
 ```ts
+import { postgresRateStore } from '@ayepi/postgres/rate'
+
 function postgresRateStore(pool: PgPool, opts?: PostgresRateStoreOptions): PostgresRateStore
 
 interface PostgresRateStoreOptions {
   readonly prefix?: string
-  readonly sweepEvery?: number   // delete rows no window can read any more, every N hits (default 1000)
-  readonly idle?: number         // drop a token bucket idle this long (ms, default 10 min)
+  readonly sweepEvery?: number                 // delete rows no algorithm reads any more, every N hits (default 1000)
+  readonly idle?: number                       // keep an idle token bucket at least this long (ms, default 10 min)
+  readonly onError?: (err: unknown) => void    // a failed sweep (default: ignored)
 }
 ```
 
@@ -225,8 +261,16 @@ Each hit runs `@ayepi/rate`'s own `applyHit` (the single implementation of `fixe
 `token-bucket`, with weighted costs): first on empty cells to learn which rows the hit reads (they depend only on
 the key, rule and time), then in one transaction that takes an advisory lock on the key, loads those rows, runs the
 algorithm on them and upserts what changed. It decides exactly as `memoryStore` does; concurrent hits on one key
-from any replica queue on the lock, so a limit of N admits exactly N. `reset(key)` clears the key, its
-sliding-window buckets and its token bucket.
+from any replica queue on the lock, so a limit of N admits exactly N. The lock is taken on the **base key** (the
+part before the first `|`): a sliding window stores `<key>|<windowStart>` rows, so a hit on `x` and a hit on a key
+spelled `x|1000` touch the same row and queue on the same lock. `reset(key)` clears the key, its sliding-window
+buckets and its token bucket.
+
+Rows expire when no algorithm reads them any more (`counterExpiry`/`bucketExpiry` from `@ayepi/rate`): a window
+counter one window after its own window ends (the next sliding window weighs it), and a token bucket once it has
+refilled to full and no sooner than `idle` after its last hit (a missing bucket reads as full, so dropping it
+changes no decision). Expired rows are deleted after every `sweepEvery`-th hit; a failed sweep goes to `onError`
+and never fails the hit, which is already committed.
 
 ```ts
 import { rateLimitedDoer } from '@ayepi/rate'
@@ -237,11 +281,12 @@ const perModel = rateLimitedDoer({ limit: 60, window: 60_000, store: postgresRat
 
 - **At-least-once.** A worker that dies mid-item leaves the row leased; after the visibility timeout any replica
   receives it again with `attempt + 1`. The work engine's handoff and live-delivery guard turn that into one run.
-- **Ordering** is best-effort oldest-deadline-first per queue, not FIFO under concurrency.
+  A dead letter followed by a failed ack is dead-lettered again on redelivery (see `deadLetter` above).
+- **Ordering:** lapsed leases first, then visible items oldest deadline first, per queue; not FIFO under
+  concurrency.
 - **Throughput.** Each pop, ack and heartbeat is one indexed statement; a hot queue's rows are short-lived, so
   autovacuum keeps up on a default configuration. A queue with millions of waiting items is better served by SQS.
-- **Pub/sub** is best-effort: a gap in `bigserial` ids that commits late during a poll can be missed, and messages
-  past `retention` are gone.
+- **Pub/sub** is best-effort: see [late commits](#postgrespubsub) for exactly when a message can be missed.
 - **Integer counters.** `increment` works on integers (`bigint`), as the work engine's group counter does.
 - **No cache store.** For `@ayepi/cache`, use its `memoryCache` or `@ayepi/redis`'s `redisCache`.
 

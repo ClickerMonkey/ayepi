@@ -11,12 +11,14 @@
 
 import { z } from 'zod';
 import type { Store } from '@ayepi/work';
-import { every, migrate, NOW, resolveOptions, started, type PgPool, type PostgresOptions, type PostgresReady } from './db';
+import { every, migrate, ms, NOW, resolveOptions, started, type PgPool, type PostgresOptions, type PostgresReady } from './db';
 
 /** Options for {@link postgresStore}. */
 export interface PostgresStoreOptions extends PostgresOptions {
   /** Delete expired keys once every this many writes (default 1000). Reads never return an expired key. */
   readonly sweepEvery?: number;
+  /** Observe a failed sweep (default: ignored). A sweep never fails the write that triggered it. */
+  readonly onError?: (err: unknown) => void;
 }
 
 /** A {@link Store} with a sweep and the migration it waits for. */
@@ -25,6 +27,7 @@ export interface PostgresStore extends Store, PostgresReady {
   set(key: string, value: string, ttl?: number): Promise<void>;
   delete(key: string): Promise<void>;
   setIfNotExists(key: string, value: string, ttl?: number): Promise<boolean>;
+  /** Add `by` (a safe integer; anything else rejects with a `TypeError`) and return the new value. */
   increment(key: string, by: number, ttl?: number): Promise<number>;
   /** Delete every expired key now; resolves to how many were deleted. */
   sweep(): Promise<number>;
@@ -67,9 +70,9 @@ export function postgresStore(pool: PgPool, opts: PostgresStoreOptions = {}): Po
     RETURNING k.value`;
   const purge = `DELETE FROM ${t} WHERE expires_at <= ${NOW}`;
   const sweep = async (): Promise<number> => Number((await pool.query(purge, [clock()])).rowCount);
-  /* the sweep runs before a write, so a failing sweep never leaves a write half-reported */
-  const maybeSweep = every(opts.sweepEvery ?? SWEEP_EVERY, sweep);
-  const ttlOf = (ttl: number | undefined): number | null => ttl || null;
+  const maybeSweep = every(opts.sweepEvery ?? SWEEP_EVERY, sweep, opts.onError ?? (() => {}));
+  /** No ttl (or 0) keeps the key; a fractional ttl rounds up to whole milliseconds. */
+  const ttlOf = (ttl: number | undefined): number | null => (ttl ? ms(ttl) : null);
 
   return {
     ready,
@@ -93,6 +96,7 @@ export function postgresStore(pool: PgPool, opts: PostgresStoreOptions = {}): Po
       return (await pool.query(claim, [clock(), key, value, ttlOf(ttl)])).rowCount === 1;
     },
     async increment(key, by, ttl) {
+      if (!Number.isSafeInteger(by)) {throw new TypeError(`postgresStore.increment: by must be a safe integer, got ${by}`);}
       await ready;
       await maybeSweep();
       return Number(ValueRow.parse((await pool.query(add, [clock(), key, by, ttlOf(ttl)])).rows[0]).value);

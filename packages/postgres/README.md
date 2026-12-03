@@ -6,8 +6,8 @@ Postgres backends for ayepi, through a [node-postgres](https://node-postgres.com
   [`@ayepi/work`](https://www.npmjs.com/package/@ayepi/work) ports: a leased, at-least-once queue
   (`FOR UPDATE SKIP LOCKED`) with delays, dedupe and dead letters, a key/value store with an atomic claim and
   counter, and pub/sub over `LISTEN`/`NOTIFY` that falls back to polling while it reconnects.
-- **`postgresRateStore`** — an [`@ayepi/rate`](https://www.npmjs.com/package/@ayepi/rate) store running rate's
-  own algorithms (weighted costs included) on rows, shared by every replica.
+- **`postgresRateStore`** (from `@ayepi/postgres/rate`) — an [`@ayepi/rate`](https://www.npmjs.com/package/@ayepi/rate)
+  store running rate's own algorithms (weighted costs included) on rows, shared by every replica.
 
 Every store creates and migrates its own tables (under a prefix, default `ayepi_`) on construction.
 
