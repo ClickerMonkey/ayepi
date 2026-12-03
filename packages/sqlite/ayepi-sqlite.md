@@ -155,7 +155,7 @@ function sqliteRateStore(db: SqliteDatabase, opts?: SqliteRateStoreOptions): Sql
 interface SqliteRateStoreOptions {
   readonly prefix?: string
   readonly sweepEvery?: number   // delete rows no window can read any more, every N hits (default 1000)
-  readonly idle?: number         // drop a token bucket idle this long (ms, default 10 min)
+  readonly idle?: number         // keep an idle token bucket at least this long (ms, default 10 min); never dropped before it is full again
 }
 ```
 

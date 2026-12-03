@@ -50,7 +50,7 @@ export const DEFAULT_COST = 1;
 const MS_PER_SECOND = 1000;
 /** Amortized cleanup: sweep expired in-memory entries once every this many `consume` calls. */
 const SWEEP_EVERY = 1000;
-/** Drop an idle in-memory token bucket after this long with no activity (it refills to full anyway). */
+/** Keep an idle in-memory token bucket at least this long; it is never dropped before it has refilled to full. */
 const BUCKET_IDLE_MS = 10 * 60 * 1000;
 
 /** The rate-limiting algorithm. */
@@ -651,6 +651,23 @@ function tokenBucket(buckets: RateCells<RateBucket>, key: string, rule: RateLimi
   return { allowed, limit: cap, remaining, reset, retryAfter };
 }
 
+/**
+ * When a window counter can be dropped (epoch ms): one window after its own window ends, because the next
+ * sliding window weighs it as its previous window.
+ */
+export function counterExpiry(counter: RateCounter, rule: RateLimitRule): number {
+  return counter.reset + rule.window;
+}
+
+/**
+ * When a token bucket can be dropped (epoch ms): once it has refilled to full (a missing bucket reads as full, so
+ * dropping it then changes nothing), and no sooner than `idle` after its last hit.
+ */
+export function bucketExpiry(bucket: RateBucket, rule: RateLimitRule, idle: number): number {
+  const refillPerMs = rule.limit / rule.window;
+  return bucket.ts + Math.max(idle, Math.ceil(Math.max(0, rule.limit - bucket.tokens) / refillPerMs));
+}
+
 /** Options for {@link memoryStore}. */
 export interface MemoryStoreOptions {
   /**
@@ -660,9 +677,10 @@ export interface MemoryStoreOptions {
    */
   readonly sweepEvery?: number;
   /**
-   * Drop an idle **token-bucket** key after this long with no activity (ms, default 10 min).
-   * Windowed (`fixed-window`/`sliding-window`) counters are always dropped once their window has
-   * elapsed, regardless of this.
+   * Keep an idle **token-bucket** key at least this long after its last hit (ms, default 10 min). A
+   * bucket is never dropped before it has refilled to full, so dropping it never grants extra tokens.
+   * Windowed (`fixed-window`/`sliding-window`) counters are dropped one window after their own window
+   * ends (a sliding window weighs the previous one), regardless of this.
    */
   readonly idleMs?: number;
 }
@@ -674,7 +692,8 @@ export interface MemoryStoreOptions {
  *
  * **Bounded memory for dynamic keys.** Entries are swept lazily so an unbounded, not-known-in-advance
  * key space (per-user/per-model rate-limit **groups**) doesn't grow without bound: a windowed counter
- * is dropped once its window elapses, and an idle token-bucket after {@link MemoryStoreOptions.idleMs}.
+ * is dropped one window after its window ends, and an idle token-bucket once it has refilled to full
+ * (and no sooner than {@link MemoryStoreOptions.idleMs}).
  * Active keys live long enough to enforce the limit; idle ones go away. Tune {@link MemoryStoreOptions}
  * for high churn.
  */
@@ -683,22 +702,53 @@ export function memoryStore(opts: MemoryStoreOptions = {}): RateLimitStore {
   const idleMs = opts.idleMs ?? BUCKET_IDLE_MS;
   const counters = new Map<string, RateCounter>();
   const buckets = new Map<string, RateBucket>();
-  const state: RateState = { counters, buckets };
+  /** When each cell may be dropped (epoch ms), set on every write: no algorithm reads it after that. */
+  const expires = { counters: new Map<string, number>(), buckets: new Map<string, number>() };
   let ops = 0;
   const sweep = (now: number) => {
     if (++ops % sweepEvery !== 0) {return;}
-    for (const [k, e] of counters) {if (e.reset <= now) {counters.delete(k);}}
-    for (const [k, b] of buckets) {if (now - b.ts > idleMs) {buckets.delete(k);}}
+    for (const [k, at] of expires.counters) {
+      if (at <= now) {
+        counters.delete(k);
+        expires.counters.delete(k);
+      }
+    }
+    for (const [k, at] of expires.buckets) {
+      if (at <= now) {
+        buckets.delete(k);
+        expires.buckets.delete(k);
+      }
+    }
   };
   return {
     consume(key, rule, now, cost) {
       sweep(now);
-      return applyHit(state, key, rule, now, cost);
+      return applyHit({
+        counters: {
+          get: (k) => counters.get(k),
+          set: (k, c) => {
+            counters.set(k, c);
+            expires.counters.set(k, counterExpiry(c, rule)); // a sliding window weighs its previous window's counter
+          },
+        },
+        buckets: {
+          get: (k) => buckets.get(k),
+          set: (k, b) => {
+            buckets.set(k, b);
+            expires.buckets.set(k, bucketExpiry(b, rule, idleMs));
+          },
+        },
+      }, key, rule, now, cost);
     },
     reset(key) {
-      counters.delete(key);
-      for (const k of counters.keys()) {if (k.startsWith(`${key}|`)) {counters.delete(k);}}
+      for (const k of counters.keys()) {
+        if (k === key || k.startsWith(`${key}|`)) {
+          counters.delete(k);
+          expires.counters.delete(k);
+        }
+      }
       buckets.delete(key);
+      expires.buckets.delete(key);
     },
   };
 }

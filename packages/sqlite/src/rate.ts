@@ -9,14 +9,14 @@
  */
 
 import { z } from 'zod';
-import { applyHit, type RateBucket, type RateCells, type RateCounter, type RateLimitStore } from '@ayepi/rate';
+import { applyHit, bucketExpiry, counterExpiry, type RateBucket, type RateCells, type RateCounter, type RateLimitStore } from '@ayepi/rate';
 import { atomic, every, resolveOptions, type SqliteDatabase, type SqliteOptions } from './db';
 
 /** Options for {@link sqliteRateStore}. */
 export interface SqliteRateStoreOptions extends Omit<SqliteOptions, 'now'> {
   /** Delete rows no window can read any more once every this many hits (default 1000). */
   readonly sweepEvery?: number;
-  /** Drop a token bucket idle this long (ms, default 10 minutes); it would have refilled anyway. */
+  /** Keep an idle token bucket at least this long (ms, default 10 minutes); it is never dropped before it has refilled to full. */
   readonly idle?: number;
 }
 
@@ -72,14 +72,14 @@ export function sqliteRateStore(db: SqliteDatabase, opts: SqliteRateStoreOptions
           const row = CounterRow.safeParse(readCounter.get(k));
           return row.success ? row.data : undefined;
         },
-        set: (k, c) => void writeCounter.run(k, c.count, c.reset, c.reset + rule.window),
+        set: (k, c) => void writeCounter.run(k, c.count, c.reset, counterExpiry(c, rule)),
       };
       const buckets: RateCells<RateBucket> = {
         get: (k) => {
           const row = BucketRow.safeParse(readBucket.get(k));
           return row.success ? row.data : undefined;
         },
-        set: (k, b) => void writeBucket.run(k, b.tokens, b.ts, b.ts + idle),
+        set: (k, b) => void writeBucket.run(k, b.tokens, b.ts, bucketExpiry(b, rule, idle)),
       };
       const result = atomic(db, () => applyHit({ counters, buckets }, key, rule, now, cost));
       sweep();

@@ -45,6 +45,26 @@ describe('sqliteRateStore', () => {
     expect(s.consume('other:t', bucket, 600, 1).allowed).toBe(false);
   });
 
+  it.each(algorithms)('%s decides like the in-memory store while both sweep on almost every hit', async (algorithm) => {
+    const rule: RateLimitRule = { limit: 4, window: algorithm === 'token-bucket' ? 86_400_000 : 100, algorithm };
+    const sql = sqliteRateStore(memory(), { sweepEvery: 2, idle: 30 });
+    const mem = memoryStore({ sweepEvery: 2, idleMs: 30 });
+    let now = 1_000;
+    for (let i = 0; i < 200; i++) {
+      now += [7, 40, 95, 130][i % 4]!; // crosses window boundaries and the idle time
+      const key = i % 3 === 0 ? 'a' : 'b';
+      expect(sql.consume(key, rule, now, 1), `${algorithm} #${i}`).toEqual(await mem.consume(key, rule, now, 1));
+    }
+  });
+
+  it('a drained token bucket is not reset to full by the idle drop', () => {
+    const s = sqliteRateStore(memory(), { sweepEvery: 1, idle: 50 });
+    const daily: RateLimitRule = { limit: 10, window: 86_400_000, algorithm: 'token-bucket' };
+    expect(s.consume('b', daily, 0, 10).allowed).toBe(true);
+    s.consume('x', daily, 100, 1); // sweeps at 100
+    expect(s.consume('b', daily, 200, 1).allowed).toBe(false);
+  });
+
   it('sweeps rows no window can read any more', () => {
     const db = memory();
     const s = sqliteRateStore(db, { sweepEvery: 2, idle: 100 });

@@ -33,6 +33,30 @@ describe('memoryStore periodic sweep', () => {
   });
 });
 
+describe('memoryStore sweep keeps what an algorithm still reads', () => {
+  it('a sliding window keeps the counter of the previous window across the boundary', async () => {
+    const store = memoryStore({ sweepEvery: 1 }); // sweeps on every hit
+    expect((await store.consume('s', sliding, 900, 1)).allowed).toBe(true); // window [0, 1000) is full
+    // at 1100 the previous window weighs 0.9: 0.9 + 1 > 1 → rejected (dropping `s|0` would have allowed it)
+    expect((await store.consume('s', sliding, 1100, 1)).allowed).toBe(false);
+    expect((await store.consume('s', sliding, 2500, 1)).allowed).toBe(true); // two windows later it is gone
+  });
+
+  it('a drained token bucket is not reset to full by the idle drop before it has refilled', async () => {
+    const store = memoryStore({ sweepEvery: 1, idleMs: 50 });
+    const daily: RateLimitRule = { limit: 10, window: 86_400_000, algorithm: 'token-bucket' };
+    expect((await store.consume('b', daily, 0, 10)).allowed).toBe(true); // drained
+    expect((await store.consume('x', daily, 100, 1)).allowed).toBe(true); // a sweep at 100: idle 100 > 50
+    expect((await store.consume('b', daily, 200, 1)).allowed).toBe(false); // still drained, not reset to full
+    const fast: RateLimitRule = { limit: 2, window: 100, algorithm: 'token-bucket' };
+    await store.consume('f', fast, 1000, 2); // drained; full again at 1100, dropped from then (idle 50 < 100)
+    await store.consume('y', fast, 1099, 1); // sweep at 1099: kept
+    expect((await store.consume('f', fast, 1099, 2)).allowed).toBe(false);
+    await store.consume('y', fast, 1300, 1); // sweep at 1300: f dropped; it reads as full, as it would anyway
+    expect((await store.consume('f', fast, 1300, 2)).allowed).toBe(true);
+  });
+});
+
 describe('memoryStore reset', () => {
   it('clears sliding-window sub-keys (the `key|window` buckets)', async () => {
     const store = memoryStore();

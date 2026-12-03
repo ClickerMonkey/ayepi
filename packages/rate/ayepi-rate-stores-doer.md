@@ -52,7 +52,7 @@ correct across instances. A store that can read and write per-key cells atomical
 transaction) can reuse the bundled algorithms: `applyHit(state, key, rule, now, cost)` runs one hit
 against `state = { counters, buckets }`, two Map-like tables (`get`/`set`) of `{ count, reset }`
 window counters and `{ tokens, ts }` token buckets, writing every changed cell back with `set`.
-`memoryStore` runs it on Maps; `@ayepi/sqlite`'s `sqliteRateStore` and `@ayepi/postgres`'s `postgresRateStore` on rows inside one transaction. Implement `RateLimitStore` for any backend (DynamoDB,
+`memoryStore` runs it on Maps; `@ayepi/sqlite`'s `sqliteRateStore` and `@ayepi/postgres`'s `postgresRateStore` on rows inside one transaction. `counterExpiry(counter, rule)` and `bucketExpiry(bucket, rule, idle)` give the time after which no algorithm reads a cell (one window past a counter's window; a bucket's time to refill to full, at least `idle`), for a store that expires rows. Implement `RateLimitStore` for any backend (DynamoDB,
 Memcached, …); only `consume` is required.
 
 ### `memoryStore` (default, bundled)
@@ -63,7 +63,7 @@ function memoryStore(opts?: MemoryStoreOptions): RateLimitStore
 interface MemoryStoreOptions {
   /** Sweep expired/idle entries once every this many `consume` calls (default 1000). */
   readonly sweepEvery?: number;
-  /** Drop an idle token-bucket after this long with no activity (ms, default 10 min). */
+  /** Keep an idle token-bucket at least this long (ms, default 10 min); never dropped before it is full again. */
   readonly idleMs?: number;
 }
 ```
@@ -74,9 +74,11 @@ their own independent budget; use the Redis store to share a limit across pods.
 
 **Bounded memory for dynamic keys.** Entries are swept lazily, so an unbounded, not-known-in-advance
 key space — e.g. per-user/per-model rate-limit **groups** (see `rateLimitedDoer` below) — doesn't grow
-without bound: a windowed counter is dropped once its window has elapsed, and an idle `token-bucket`
-after `idleMs` (default 10 min; they refill to full anyway). Active keys live long enough to enforce
-the limit; idle ones go away. For high churn, lower `sweepEvery` (tighter memory, a little more scan
+without bound: a windowed counter is dropped one window after its own window ends (a `sliding-window`
+weighs the previous window's counter, so it stays readable for that long), and an idle `token-bucket`
+once it has refilled to full, and no sooner than `idleMs` after its last hit (default 10 min). A
+missing bucket reads as full, so dropping a full one changes no decision. Active keys live long
+enough to enforce the limit; idle ones go away. For high churn, lower `sweepEvery` (tighter memory, a little more scan
 cost) and/or `idleMs`: `memoryStore({ sweepEvery: 200, idleMs: 30_000 })`.
 
 ### `redisStore` — `@ayepi/rate/redis`
