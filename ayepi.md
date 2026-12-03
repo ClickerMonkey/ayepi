@@ -85,8 +85,8 @@ Cross-cutting conventions, true across the whole library:
 | --- | --- |
 | [`./ayepi-work.md`](./ayepi-work.md) · [`-ports`](./ayepi-work-ports.md) · [`-deps-schedule`](./ayepi-work-deps-schedule.md) | a typed **work/job engine**: retries, dependencies, scheduling, batching, distributed waits. The `Queue`/`Store`/`PubSub` ports + the bundled in-memory (optionally **file-backed/durable**) backend. |
 | [`./ayepi-files.md`](./ayepi-files.md) | an **S3-like, stream-first file store** with prefix listing + presigned upload/download URLs (filesystem impl + `mountFiles`). |
-| [`./ayepi-sqlite.md`](./ayepi-sqlite.md) | **SQLite** backends on one file (better-sqlite3): the `@ayepi/work` `Queue`/`Store`/`PubSub` and an `@ayepi/rate` store, shared across processes. |
-| [`./ayepi-postgres.md`](./ayepi-postgres.md) | **Postgres** backends on a `pg` pool: the `@ayepi/work` `Queue` (`SKIP LOCKED` leases) / `Store` / `PubSub` (`LISTEN`/`NOTIFY`) and an `@ayepi/rate` store, shared by every replica. |
+| [`./ayepi-sqlite.md`](./ayepi-sqlite.md) | **SQLite** backends on one file (better-sqlite3): the `@ayepi/work` `Queue`/`Store`/`PubSub` and an `@ayepi/rate` store (at `@ayepi/sqlite/rate`), shared across processes. |
+| [`./ayepi-postgres.md`](./ayepi-postgres.md) | **Postgres** backends on a `pg` pool: the `@ayepi/work` `Queue` (`SKIP LOCKED` leases) / `Store` / `PubSub` (`LISTEN`/`NOTIFY`) and an `@ayepi/rate` store (at `@ayepi/postgres/rate`), shared by every replica. |
 | [`./ayepi-redis.md`](./ayepi-redis.md) | **Redis** backends: pub/sub `Broker` (multi-pod fanout) + a `@ayepi/work` `Store`/`PubSub` + a cache store. |
 | [`./ayepi-aws.md`](./ayepi-aws.md) | **AWS** backends: an **SQS** work queue (large payloads offloaded to **S3**) + an **S3** file store/presigner. |
 

@@ -19,7 +19,10 @@ tables and every ayepi port can share the file; any number of processes may open
 | `sqliteStore(db, opts?)` | `@ayepi/work` `Store` (TTL, atomic `setIfNotExists`, atomic `increment`) | `<prefix>kv` |
 | `sqlitePubSub(db, opts?)` | `@ayepi/work` `PubSub` (in-process at once, other processes by polling) | `<prefix>pubsub` |
 | `sqliteBackend(db, opts?)` | all three work ports, to spread into `createWork` | the above |
-| `sqliteRateStore(db, opts?)` | `@ayepi/rate` `RateLimitStore` (every algorithm, weighted costs) | `<prefix>rate_counter`, `<prefix>rate_bucket` |
+| `sqliteRateStore(db, opts?)` from `@ayepi/sqlite/rate` | `@ayepi/rate` `RateLimitStore` (every algorithm, weighted costs) | `<prefix>rate_counter`, `<prefix>rate_bucket` |
+
+The rate store is a separate entry, `@ayepi/sqlite/rate`, so the main entry never loads `@ayepi/rate` (an
+optional peer).
 
 ```sh
 pnpm add @ayepi/sqlite better-sqlite3 zod
@@ -30,7 +33,8 @@ pnpm add @ayepi/sqlite better-sqlite3 zod
 import Database from 'better-sqlite3'
 import { createWork, defineWork } from '@ayepi/work'
 import { limiter } from '@ayepi/rate'
-import { sqliteBackend, sqliteRateStore } from '@ayepi/sqlite'
+import { sqliteBackend } from '@ayepi/sqlite'
+import { sqliteRateStore } from '@ayepi/sqlite/rate'
 
 const db = new Database('hub.db')
 db.pragma('journal_mode = WAL')       // readers never block the writer
@@ -150,6 +154,8 @@ const work = createWork({ work, ...backend })
 ## `sqliteRateStore`
 
 ```ts
+import { sqliteRateStore } from '@ayepi/sqlite/rate'
+
 function sqliteRateStore(db: SqliteDatabase, opts?: SqliteRateStoreOptions): SqliteRateStore
 
 interface SqliteRateStoreOptions {

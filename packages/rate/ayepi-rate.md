@@ -110,7 +110,7 @@ Everything below is exported. `@internal` symbols are intentionally omitted.
 | `RateLimitedDoerOptions` | interface | Options for `rateLimitedDoer` (global + group limits, backlog watch). |
 | `RateLimitedDoer` | interface | The doer `rateLimitedDoer` returns (a `Doer` whose `do` takes `RateTaskOptions`). |
 | `RateTaskOptions` | interface | Per-task options — `DoerTaskOptions` + `groupLimit`/`groupWindow`/`groupAlgorithm`/`cost`. |
-| `applyHit` | function | The single implementation of all three algorithms over a `RateState` (Map-like cells); `memoryStore` runs it on Maps, the `@ayepi/sqlite` and `@ayepi/postgres` stores on rows. |
+| `applyHit` | function | The single implementation of all three algorithms over a `RateState` (Map-like cells); `memoryStore` runs it on Maps, the `@ayepi/sqlite/rate` and `@ayepi/postgres/rate` stores on rows. |
 | `counterExpiry` · `bucketExpiry` | function | When a stored cell can be dropped: a window counter one window after its window ends; a token bucket once it has refilled to full (at least `idle` after its last hit). |
 | `RateState` / `RateCells` / `RateCounter` / `RateBucket` | interfaces | The cells `applyHit` reads and writes back: window counters `{ count, reset }` and token buckets `{ tokens, ts }`. |
 | `RateHit` | interface | One hit for `limiter.check`: `{ now?, cost? }`. |

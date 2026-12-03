@@ -1,11 +1,26 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { limiter, memoryStore, type Algorithm, type RateLimitRule } from '@ayepi/rate';
-import { DEFAULT_PREFIX, sqliteRateStore } from '../src/index';
+import { sqliteRateStore } from '../src/rate';
+import * as main from '../src/index';
+import { DEFAULT_PREFIX } from '../src/db';
 import { memory, sharedFile } from './helpers';
 
 const algorithms: Algorithm[] = ['fixed-window', 'sliding-window', 'token-bucket'];
 
 describe('sqliteRateStore', () => {
+  it('lives at the ./rate entry, so the main entry never loads @ayepi/rate', async () => {
+    expect('sqliteRateStore' in main).toBe(false);
+    const { readFile } = await import('node:fs/promises');
+    const index = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+    const reachable = ['index', 'db', 'queue', 'store', 'pubsub'];
+    for (const f of reachable) {
+      const src = await readFile(new URL(`../src/${f}.ts`, import.meta.url), 'utf8');
+      expect(src, f).not.toMatch(/from '@ayepi\/rate'/);
+      expect(src, f).not.toMatch(/from '\.\/rate'/);
+    }
+    expect(index).not.toContain('sqliteRateStore }');
+  });
+
   it.each(algorithms)('%s decides exactly like the in-memory store, weighted costs included', async (algorithm) => {
     const rule: RateLimitRule = { limit: 10, window: 1000, algorithm };
     const sql = sqliteRateStore(memory());

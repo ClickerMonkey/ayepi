@@ -2,14 +2,14 @@
  * # @ayepi/sqlite
  *
  * SQLite backends for ayepi, on a connection you open (a `better-sqlite3` `Database`): the `@ayepi/work` ports
- * ({@link sqliteQueue}, {@link sqliteStore}, {@link sqlitePubSub}, or all three as {@link sqliteBackend}) and an
- * `@ayepi/rate` store ({@link sqliteRateStore}). One database file can hold the application's own tables and every
+ * ({@link sqliteQueue}, {@link sqliteStore}, {@link sqlitePubSub}, or all three as {@link sqliteBackend}). The
+ * `@ayepi/rate` store is at `@ayepi/sqlite/rate`. One database file can hold the application's own tables and every
  * ayepi port; any number of processes may share it.
  *
  * ```ts
  * import Database from 'better-sqlite3'
  * import { createWork } from '@ayepi/work'
- * import { sqliteBackend, sqliteRateStore } from '@ayepi/sqlite'
+ * import { sqliteBackend } from '@ayepi/sqlite'
  *
  * const db = new Database('hub.db')
  * db.pragma('journal_mode = WAL')
@@ -33,8 +33,6 @@ export { sqliteStore } from './store';
 export type { SqliteStore, SqliteStoreOptions } from './store';
 export { sqlitePubSub } from './pubsub';
 export type { SqlitePubSub, SqlitePubSubOptions } from './pubsub';
-export { sqliteRateStore } from './rate';
-export type { SqliteRateStore, SqliteRateStoreOptions } from './rate';
 
 /** Options for {@link sqliteBackend}: the shared prefix and clock, and per-port options. */
 export interface SqliteBackendOptions extends SqliteOptions {

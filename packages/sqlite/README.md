@@ -6,8 +6,8 @@ SQLite backends for ayepi on one database file, through a
 - **`sqliteQueue`**, **`sqliteStore`**, **`sqlitePubSub`** (or all three as **`sqliteBackend`**) — the
   [`@ayepi/work`](https://www.npmjs.com/package/@ayepi/work) ports: a leased, at-least-once queue with dead
   letters, a key/value store with an atomic claim and counter, and pub/sub across processes.
-- **`sqliteRateStore`** — an [`@ayepi/rate`](https://www.npmjs.com/package/@ayepi/rate) store running rate's
-  own algorithms (weighted costs included) on rows, shared by every process using the file.
+- **`sqliteRateStore`** (from `@ayepi/sqlite/rate`) — an [`@ayepi/rate`](https://www.npmjs.com/package/@ayepi/rate)
+  store running rate's own algorithms (weighted costs included) on rows, shared by every process using the file.
 
 ```sh
 pnpm add @ayepi/sqlite better-sqlite3 zod

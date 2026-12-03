@@ -3,7 +3,11 @@
  *
  * Runs `@ayepi/rate`'s own algorithms ({@link applyHit}) on rows instead of Maps, inside one write transaction per
  * hit, so every algorithm and weighted cost behaves exactly as in the in-memory store while the limit is shared by
- * every process using the file.
+ * every process using the file. Imported from `@ayepi/sqlite/rate`, so the main entry never loads `@ayepi/rate`.
+ *
+ * ```ts
+ * import { sqliteRateStore } from '@ayepi/sqlite/rate'
+ * ```
  *
  * @module
  */
@@ -11,6 +15,8 @@
 import { z } from 'zod';
 import { applyHit, bucketExpiry, counterExpiry, type RateBucket, type RateCells, type RateCounter, type RateLimitStore } from '@ayepi/rate';
 import { atomic, every, resolveOptions, type SqliteDatabase, type SqliteOptions } from './db';
+
+export type { SqliteDatabase, SqliteOptions } from './db';
 
 /** Options for {@link sqliteRateStore}. */
 export interface SqliteRateStoreOptions extends Omit<SqliteOptions, 'now'> {
