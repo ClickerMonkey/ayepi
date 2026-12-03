@@ -1,0 +1,232 @@
+/**
+ * The ports on a REAL Postgres, under concurrency: several pools stand in for several replicas.
+ *
+ * Run with: `pnpm --filter @ayepi/postgres test:integration` (AYEPI_POSTGRES_URL, or Docker for a container).
+ */
+import { describe, it, expect, afterEach, inject } from 'vitest';
+import pg from 'pg';
+import { postgresPubSub, postgresQueue, postgresRateStore, postgresStore } from '../src/index';
+import { fresh, until, wait } from './helpers';
+
+let pools: pg.Pool[] = [];
+let subs: { close(): void }[] = [];
+const replica = (max = 10): pg.Pool => {
+  const p = new pg.Pool({ connectionString: inject('postgresUrl'), max });
+  p.on('error', () => {}); // a terminated idle client
+  pools.push(p);
+  return p;
+};
+const pubsub = (...args: Parameters<typeof postgresPubSub>): ReturnType<typeof postgresPubSub> => {
+  const ps = postgresPubSub(...args);
+  subs.push(ps);
+  return ps;
+};
+/* each test's replicas go away with it, so the server's connection limit is never reached */
+afterEach(async () => {
+  for (const s of subs) {s.close();}
+  await Promise.all(pools.map((p) => p.end()));
+  pools = [];
+  subs = [];
+});
+
+describe('postgresQueue on a real server', () => {
+  it('concurrent poppers on four replicas never lease the same item twice', async () => {
+    const prefix = fresh();
+    const queues = Array.from({ length: 4 }, () => postgresQueue(replica(), { prefix }));
+    await Promise.all(queues.map((q) => q.ready));
+    const total = 600;
+    await Promise.all(Array.from({ length: total }, (_v, i) => queues[i % 4]!.push(`item-${i}`)));
+    const leased: string[] = [];
+    /* 16 workers (4 per replica) race to pop in small batches until the queue is empty */
+    await Promise.all(Array.from({ length: 16 }, async (_v, w) => {
+      const q = queues[w % 4]!;
+      for (;;) {
+        const got = await q.pop(7, 30_000);
+        if (got.length === 0) {break;}
+        for (const p of got) {
+          leased.push(p.body);
+          expect(p.attempt).toBe(1);
+        }
+        await Promise.all(got.map((p) => q.ack(p)));
+      }
+    }));
+    expect(leased).toHaveLength(total);
+    expect(new Set(leased).size).toBe(total);
+    expect(await queues[0]!.size()).toBe(0);
+  });
+
+  it('a lapsed lease is redelivered with attempt + 1 on another replica; the stale ack is refused', async () => {
+    const prefix = fresh();
+    const a = postgresQueue(replica(), { prefix });
+    const b = postgresQueue(replica(), { prefix });
+    await a.push('job');
+    const [first] = await a.pop(1, 200);
+    expect(first?.attempt).toBe(1);
+    expect(await b.pop(1, 200)).toEqual([]);
+    await wait(250);
+    const [second] = await b.pop(1, 10_000);
+    expect(second).toMatchObject({ body: 'job', attempt: 2 });
+    await a.ack(first!); // stale
+    await a.fail(first!); // stale
+    expect(await b.size()).toBe(1);
+    expect(await a.pop(1, 200)).toEqual([]); // still held by b
+    await b.ack(second!);
+    expect(await a.size()).toBe(0);
+  });
+
+  it('concurrent reclaimers redeliver an expired item to exactly one of them', async () => {
+    const prefix = fresh();
+    const queues = Array.from({ length: 4 }, () => postgresQueue(replica(), { prefix }));
+    await queues[0]!.push('x');
+    await queues[0]!.pop(1, 100);
+    await wait(150);
+    const got = (await Promise.all(queues.flatMap((q) => [q.pop(1, 10_000), q.pop(1, 10_000)]))).flat();
+    expect(got.map((p) => p.attempt)).toEqual([2]);
+  });
+
+  it('heartbeat extends the lease past its first deadline', async () => {
+    const prefix = fresh();
+    const a = postgresQueue(replica(), { prefix });
+    const b = postgresQueue(replica(), { prefix });
+    await a.push('long');
+    const [p] = await a.pop(1, 300);
+    for (let i = 0; i < 4; i++) {
+      await wait(150);
+      await a.heartbeat(p!, 300);
+      expect(await b.pop(1, 300)).toEqual([]); // 600 ms in, still held
+    }
+    await a.ack(p!);
+    expect(await b.size()).toBe(0);
+  });
+
+  it('a delayed push becomes visible on time; fail puts it back after its delay', async () => {
+    const q = postgresQueue(replica(), { prefix: fresh() });
+    await q.push('later', { delay: 300 });
+    expect(await q.pop(1, 1000)).toEqual([]);
+    await wait(350);
+    const [p] = await q.pop(1, 1000);
+    expect(p?.body).toBe('later');
+    await q.fail(p!, 300);
+    expect(await q.pop(1, 1000)).toEqual([]);
+    await wait(350);
+    expect((await q.pop(1, 1000))[0]?.attempt).toBe(2);
+  });
+
+  it('concurrent pushes with one dedupe key keep one item', async () => {
+    const prefix = fresh();
+    const queues = Array.from({ length: 3 }, () => postgresQueue(replica(), { prefix }));
+    await Promise.all(Array.from({ length: 30 }, (_v, i) => queues[i % 3]!.push(`v${i}`, { dedupeKey: 'once' })));
+    expect(await queues[0]!.size()).toBe(1);
+  });
+
+  it('dead letters', async () => {
+    const q = postgresQueue(replica(), { prefix: fresh() });
+    await q.deadLetter('body', 'boom');
+    expect(await q.dead()).toEqual([{ body: 'body', error: 'boom', at: expect.any(Number) }]);
+  });
+
+  it('replicas starting at once migrate once', async () => {
+    const prefix = fresh();
+    const all = Array.from({ length: 6 }, () => postgresQueue(replica(2), { prefix }));
+    await Promise.all(all.map((q) => q.ready));
+    const p = replica(1);
+    expect((await p.query(`SELECT component, version FROM ${prefix}migrations`)).rows).toEqual([{ component: 'queue', version: 1 }]);
+  });
+});
+
+describe('postgresStore on a real server', () => {
+  it('increment is atomic under concurrency across replicas', async () => {
+    const prefix = fresh();
+    const stores = Array.from({ length: 4 }, () => postgresStore(replica(), { prefix }));
+    const results = await Promise.all(Array.from({ length: 400 }, (_v, i) => stores[i % 4]!.increment('n', 1, 60_000)));
+    expect(await stores[0]!.get('n')).toBe('400');
+    expect(new Set(results).size).toBe(400); // every caller saw its own step
+    await Promise.all(Array.from({ length: 100 }, (_v, i) => stores[i % 4]!.increment('n', -2)));
+    expect(await stores[1]!.get('n')).toBe('200');
+  });
+
+  it('setIfNotExists races: exactly one winner for an absent key and for an expired one', async () => {
+    const prefix = fresh();
+    const stores = Array.from({ length: 4 }, () => postgresStore(replica(), { prefix }));
+    await Promise.all(stores.map((s) => s.ready)); // warm every pool, so the race is between statements, not connects
+    await Promise.all(stores.map((s) => s.get('warm')));
+    /* the ttl outlives the race: a winner can only be displaced by the claim being non-atomic, never by expiry */
+    const race = async (key: string): Promise<number> =>
+      (await Promise.all(Array.from({ length: 60 }, (_v, i) => stores[i % 4]!.setIfNotExists(key, `w${i}`, 30_000)))).filter(Boolean).length;
+    expect(await race('claim')).toBe(1);
+    expect(await race('claim')).toBe(0);
+    await stores[0]!.set('expiring', 'old', 100);
+    await wait(150);
+    expect(await race('expiring')).toBe(1); // expired: taken over by exactly one
+    expect(await stores[1]!.get('expiring')).toMatch(/^w\d+$/);
+  });
+
+  it('ttl expiry is lazy for reads and swept on demand', async () => {
+    const prefix = fresh();
+    const s = postgresStore(replica(), { prefix });
+    await s.set('t', 'v', 150);
+    await s.set('keep', 'v');
+    expect(await s.get('t')).toBe('v');
+    await wait(200);
+    expect(await s.get('t')).toBeUndefined();
+    expect(await s.sweep()).toBe(1);
+    expect(await s.get('keep')).toBe('v');
+  });
+});
+
+describe('postgresPubSub on a real server', () => {
+  it('delivers across two replicas, large messages included', async () => {
+    const prefix = fresh();
+    const a = pubsub(replica(), { prefix });
+    const b = pubsub(replica(), { prefix });
+    const heardA: string[] = [];
+    const heardB: string[] = [];
+    a.subscribe((m) => heardA.push(m));
+    b.subscribe((m) => heardB.push(m));
+    await wait(200);
+    const big = 'é'.repeat(6000); // 12 000 bytes: over the notification limit
+    await a.publish('one');
+    await b.publish(big);
+    await until(() => heardA.length === 2 && heardB.length === 2);
+    await wait(100);
+    expect(heardA).toEqual(['one', big]);
+    expect(heardB).toEqual(['one', big]);
+    a.close();
+    b.close();
+  });
+
+  it('a terminated listening connection falls back to polling and reconnects', async () => {
+    const prefix = fresh();
+    const errors: unknown[] = [];
+    const a = pubsub(replica(), { prefix });
+    const b = pubsub(replica(), { prefix, poll: 50, onError: (e) => errors.push(e) });
+    const heard: string[] = [];
+    b.subscribe((m) => heard.push(m));
+    await wait(200);
+    const admin = replica(1);
+    const killed = await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1 AND pid <> pg_backend_pid()`, [`LISTEN "${prefix}pubsub"`]);
+    expect(killed.rowCount).toBe(1);
+    await a.publish('during');
+    await until(() => heard.length === 1);
+    await until(async () => (await admin.query(`SELECT 1 FROM pg_stat_activity WHERE query = $1`, [`LISTEN "${prefix}pubsub"`])).rowCount === 1);
+    await a.publish('after');
+    await until(() => heard.length === 2);
+    await wait(150);
+    expect(heard).toEqual(['during', 'after']);
+    a.close();
+    b.close();
+  });
+});
+
+describe('postgresRateStore on a real server', () => {
+  it('admits exactly the limit under concurrent hits from several replicas', async () => {
+    const prefix = fresh();
+    const stores = Array.from({ length: 4 }, () => postgresRateStore(replica(), { prefix }));
+    const rule = { limit: 25, window: 60_000, algorithm: 'sliding-window', countRejected: false } as const;
+    const now = Date.now();
+    const results = await Promise.all(Array.from({ length: 100 }, (_v, i) => stores[i % 4]!.consume('user', rule, now, 1)));
+    expect(results.filter((r) => r.allowed)).toHaveLength(25);
+    await stores[0]!.reset('user');
+    expect((await stores[1]!.consume('user', rule, now, 1)).allowed).toBe(true);
+  });
+});

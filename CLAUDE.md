@@ -44,6 +44,9 @@ Guidance for working in this repo — a pnpm monorepo of `@ayepi/*` packages.
   `@ayepi/cache` store.
 - `@ayepi/sqlite` — SQLite (better-sqlite3, on a connection the app opens): the `@ayepi/work` Queue +
   Store + PubSub and an `@ayepi/rate` store, on one file shared across processes.
+- `@ayepi/postgres` — Postgres (on a `pg` pool the app supplies): the `@ayepi/work` Queue (`SKIP LOCKED`
+  leases) + Store + PubSub (`LISTEN`/`NOTIFY` with a polling fallback) and an `@ayepi/rate` store, shared by
+  every replica.
 - `@ayepi/aws` — AWS: an SQS `@ayepi/work` queue (large payloads offloaded to S3), an S3
   `@ayepi/files` store, and a pooled SDK request handler.
 

@@ -52,7 +52,7 @@ correct across instances. A store that can read and write per-key cells atomical
 transaction) can reuse the bundled algorithms: `applyHit(state, key, rule, now, cost)` runs one hit
 against `state = { counters, buckets }`, two Map-like tables (`get`/`set`) of `{ count, reset }`
 window counters and `{ tokens, ts }` token buckets, writing every changed cell back with `set`.
-`memoryStore` runs it on Maps; `@ayepi/sqlite`'s `sqliteRateStore` on rows inside one transaction. Implement `RateLimitStore` for any backend (Postgres, DynamoDB,
+`memoryStore` runs it on Maps; `@ayepi/sqlite`'s `sqliteRateStore` and `@ayepi/postgres`'s `postgresRateStore` on rows inside one transaction. Implement `RateLimitStore` for any backend (DynamoDB,
 Memcached, …); only `consume` is required.
 
 ### `memoryStore` (default, bundled)
