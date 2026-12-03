@@ -186,7 +186,11 @@ fires per occurrence (a `setIfNotExists` lease keyed by the fire time).
 Everything sits on three interfaces — `Queue` (durable log with visibility-timeout
 leases + heartbeat), `PubSub` (best-effort fanout), and `Store` (get/set/`setIfNotExists`/`increment`).
 `@ayepi/work` bundles an in-memory implementation (`memoryBackend()`), and the same
-engine runs distributed by swapping the ports for Redis/SQS/etc.:
+engine runs distributed by swapping the ports — `postgresBackend(pool)` from
+[`@ayepi/postgres`](https://www.npmjs.com/package/@ayepi/postgres), `sqliteBackend(db)` from
+[`@ayepi/sqlite`](https://www.npmjs.com/package/@ayepi/sqlite), the Redis store + pubsub from
+[`@ayepi/redis`](https://www.npmjs.com/package/@ayepi/redis), the SQS queue from
+[`@ayepi/aws/sqs`](https://www.npmjs.com/package/@ayepi/aws), or your own:
 
 ```ts
 import { createWork, memoryBackend } from '@ayepi/work'

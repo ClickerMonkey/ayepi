@@ -346,7 +346,8 @@ ioredis connection serves both the store and the (publisher side of the) pubsub:
 import Redis from 'ioredis';
 import { redisStore, redisPubSub } from '@ayepi/redis';
 import { createWork } from '@ayepi/work';
-import { sqsQueue } from '@ayepi/aws'; // any durable Queue implementation
+import { SQSClient } from '@aws-sdk/client-sqs';
+import { sqsQueue } from '@ayepi/aws/sqs'; // any durable Queue implementation
 
 const redis = new Redis(process.env.REDIS_URL!, { maxRetriesPerRequest: null });
 
@@ -354,7 +355,7 @@ const work = createWork({
   work: workDef,
   store: redisStore(redis, { prefix: 'work:' }),
   pubsub: redisPubSub(redis, { channel: 'work' }),
-  queue: sqsQueue({ url: process.env.QUEUE_URL! }),
+  queue: sqsQueue({ client: new SQSClient({}), queueUrl: process.env.QUEUE_URL! }),
 });
 ```
 

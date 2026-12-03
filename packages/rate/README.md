@@ -61,6 +61,7 @@ another framework):
 
 ```ts
 import { limiter, rateLimitResponse } from '@ayepi/rate'
+import { reject } from '@ayepi/core'
 
 const lim = limiter({ limit: 100, window: 60_000, algorithm: 'token-bucket' })
 
@@ -129,7 +130,20 @@ rateLimit.server(limit, {
 })
 ```
 
-Implement the `RateLimitStore` interface for any other backend.
+SQL stores run the same algorithms on rows, one transaction per hit:
+`sqliteRateStore(db)` from [`@ayepi/sqlite/rate`](https://www.npmjs.com/package/@ayepi/sqlite)
+(one file shared by every process) and `postgresRateStore(pool)` from
+[`@ayepi/postgres/rate`](https://www.npmjs.com/package/@ayepi/postgres) (shared by every replica):
+
+```ts
+import { postgresRateStore } from '@ayepi/postgres/rate'
+
+rateLimit.server(limit, { key: (io) => io.ctx.user.id, limit: 100, window: 60_000, store: postgresRateStore(pool) })
+```
+
+Implement the `RateLimitStore` interface for any other backend; `applyHit` runs the bundled
+algorithms over your own cells, and `counterExpiry`/`bucketExpiry` say when a stored cell can be
+dropped.
 
 ## Customizing the response
 

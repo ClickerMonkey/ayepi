@@ -96,6 +96,7 @@ Cross-cutting conventions, true across the whole library:
 | [`./ayepi-mcp.md`](./ayepi-mcp.md) | expose a spec as schema-validated **[MCP](https://modelcontextprotocol.io) tools** executed against your app; serve any tools, resources and prompts, including tools defined at runtime and filtered views per client; many endpoints by path with bearer auth; and call MCP servers with a typed client (Streamable HTTP, stdio or in process). |
 | [`./ayepi-push.md`](./ayepi-push.md) | send **web push** notifications: VAPID keys and signing, `aes128gcm` payload encryption (and decryption, for tests), on WebCrypto with no dependencies. |
 | [`./ayepi-mock.md`](./ayepi-mock.md) | stand up a **mock server** that returns schema-valid fake data (deterministic seeding, auto pagination). |
+| [`./ayepi-env.md`](./ayepi-env.md) | load **typed config** on zod: `env({...})` over `process.env`, records and `.env`/JSON files (`@ayepi/env/load`), with coercion, computed fields, aliasing, and live/subscribable dynamic values (`asyncEnv`). |
 | [`./ayepi-codec.md`](./ayepi-codec.md) | round-trip rich values (`Date`/`BigInt`/`Map`/`Set`/`Error`/custom) through JSON. |
 | [`./ayepi-updown.md`](./ayepi-updown.md) | orchestrate **graceful startup/shutdown** with dependencies + liveness/readiness probes. |
 | [`./ayepi-plugin.md`](./ayepi-plugin.md) | compose an API from independent **plugins** and **install/uninstall** them into a running server. |
@@ -114,6 +115,7 @@ Cross-cutting conventions, true across the whole library:
 - **Deploy** → `./ayepi-node.md` / `./ayepi-bun.md` / `./ayepi-deno.md` (Workers/edge: `./ayepi-core.md`).
 - **Expose as MCP tools, serve MCP resources/prompts, call an MCP server / mock the API** → `./ayepi-mcp.md` / `./ayepi-mock.md`.
 - **Send web push notifications to browsers** → `./ayepi-push.md`.
+- **Typed config / environment variables** → `./ayepi-env.md`.
 - **Graceful shutdown / health probes** → `./ayepi-updown.md` (flush logs via `logger.close()`).
 - **Build a modular, hot-pluggable app** → `./ayepi-plugin.md`.
 - **Find the breaking point / load-test / harden under load** → `./ayepi-stress.md`.

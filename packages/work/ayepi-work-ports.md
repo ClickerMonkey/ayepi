@@ -127,6 +127,10 @@ interface Store {
 
 ## Swapping in a custom backend
 
+Ready-made ports: [`./ayepi-postgres.md`](./ayepi-postgres.md) (`postgresBackend(pool)`, all three),
+[`./ayepi-sqlite.md`](./ayepi-sqlite.md) (`sqliteBackend(db)`, all three), [`./ayepi-redis.md`](./ayepi-redis.md)
+(`redisStore` + `redisPubSub`) and [`./ayepi-aws.md`](./ayepi-aws.md) (`sqsQueue`).
+
 The same engine runs distributed by passing your own ports. The engine uses the bundled
 in-memory backend **only when at least one** of `queue`/`pubsub`/`store` is missing — so
 provide **all three** to go fully custom:

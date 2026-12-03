@@ -415,7 +415,8 @@ interface Limiter {
 `RateLimitResult` is `RateLimitInfo` plus `readonly allowed: boolean`.
 
 ```ts
-import { limiter, reject } from '@ayepi/rate' // reject is from @ayepi/core
+import { limiter } from '@ayepi/rate'
+import { reject } from '@ayepi/core'
 
 const lim = limiter({ limit: 100, window: 60_000, algorithm: 'token-bucket' })
 

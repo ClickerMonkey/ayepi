@@ -42,8 +42,10 @@ const user = await sdk.call('getUser', { id: 'u1' })    // fully typed, one data
 | [`@ayepi/deno`](packages/deno) | [Deno](https://deno.com) adapter — native `fetch` + `Deno.upgradeWebSocket`. | none |
 | [`@ayepi/redis`](packages/redis) | Redis backends: pub/sub `Broker` (multi-pod fanout), a `@ayepi/work` `Store` + `PubSub`, and a `@ayepi/cache` store — all retry-resilient. | `ioredis` |
 | [`@ayepi/files`](packages/files) | Generic, S3-like, **stream-first** key/value file store (prefix list + presigned upload/download URLs); ships a filesystem impl. | — (Node `fs`) |
-| [`@ayepi/aws`](packages/aws) | AWS backends: an **SQS** `@ayepi/work` queue (large payloads offloaded to S3) and an **S3** `@ayepi/files` store + presigner. | `@aws-sdk/*` |
-| [`@ayepi/rate`](packages/rate) | Rate-limiting middleware + a rate-limited [doer](packages/core/src/doer.ts) (pluggable stores, multiple algorithms). | — (Redis store optional) |
+| [`@ayepi/sqlite`](packages/sqlite) | SQLite backends on one database file: the `@ayepi/work` `Queue` + `Store` + `PubSub`, and an `@ayepi/rate` store at `@ayepi/sqlite/rate` — shared across processes. | `better-sqlite3` |
+| [`@ayepi/postgres`](packages/postgres) | Postgres backends on a pool the app supplies: the `@ayepi/work` `Queue` (`SKIP LOCKED` leases) + `Store` + `PubSub` (`LISTEN`/`NOTIFY`, polling fallback), and an `@ayepi/rate` store at `@ayepi/postgres/rate` — shared by every replica. | `pg` |
+| [`@ayepi/aws`](packages/aws) | AWS backends: an **SQS** `@ayepi/work` queue (large payloads offloaded to S3), an **S3** `@ayepi/files` store + presigner, and a pooled SDK request handler. | `@aws-sdk/*` |
+| [`@ayepi/rate`](packages/rate) | Rate-limiting middleware + a rate-limited [doer](packages/core/src/doer.ts) (pluggable stores, multiple algorithms). | — (Redis/SQLite/Postgres stores optional) |
 | [`@ayepi/updown`](packages/updown) | Graceful startup/shutdown orchestration with liveness/readiness. | — |
 | [`@ayepi/log`](packages/log) | Structured logging — AsyncLocalStorage trace context, console/file transports, middleware. | — |
 | [`@ayepi/work`](packages/work) | Type-safe distributed work / job-queue + workflow engine (retries, dependencies, scheduling). | — (in-memory bundled) |
@@ -55,6 +57,9 @@ const user = await sdk.call('getUser', { id: 'u1' })    // fully typed, one data
 | [`@ayepi/codec`](packages/codec) | Rich JSON codec — round-trips `Date`/`BigInt`/`Map`/`Set`/`Error` and custom types through a string. | none |
 | [`@ayepi/plugin`](packages/plugin) | A plugin system — compose an API from independent plugins (spec + impl + state service + lifecycle + deps) and hot install/uninstall them into a running server. | — |
 | [`@ayepi/cache`](packages/cache) | Response-caching middleware — per-request key + dev-defined `vary`, bounded by time (`ttl`/stale-while-revalidate) and memory (LRU `maxBytes`/`maxEntries`). | — |
+| [`@ayepi/env`](packages/env) | Typed, lazy, reactive environment/config on zod — reads `process.env`, records, `.env`/JSON files; computed fields, aliasing, live values. | — |
+| [`@ayepi/stress`](packages/stress) | Load/stress harness — archetype workloads (noop/io/net/cpu), a closed-loop generator, breaking-point search, server-side instrumentation. | — |
+| [`@ayepi/context`](packages/context) | CLI (`npx @ayepi/context`) that flattens `ayepi.md` + every installed `@ayepi/*` package's agent reference into one folder for a coding agent. | none |
 
 The core is **fetch-native**, so HTTP "just works" on any modern runtime by
 passing `app.fetch`. The only runtime-specific glue an adapter adds is WebSocket
@@ -71,7 +76,8 @@ spec, Node server, single-file Vue client), ramping from a hello world (01) thro
 explorer (06), an **everything** dashboard wiring auth + rate + log + otel + work +
 updown + codec + mcp together (07), a **`@ayepi/plugin`** host that installs plugins into a
 running server with hot uninstall/reinstall (08), a **`@ayepi/cache`** per-user response
-cache (09), and a **`@ayepi/files`** presigned-URL file store (10):
+cache (09), a **`@ayepi/files`** presigned-URL file store (10), and a **fullstack** Vite app
+using every package with swappable redis/aws backends (11):
 
 ```sh
 pnpm -r build                            # build the packages the examples import
@@ -434,7 +440,8 @@ implement(api).middleware(cache, async (io) => {
 
 A rate-limit middleware is short-circuit in action: derive a key from the request
 context, and an over-limit request returns a 429 (a ws error frame over ws).
-Pluggable store (in-memory or [`@ayepi/rate/redis`](packages/rate) for multi-pod),
+Pluggable store (in-memory, or for multi-pod [`@ayepi/rate/redis`](packages/rate),
+[`@ayepi/sqlite/rate`](packages/sqlite) or [`@ayepi/postgres/rate`](packages/postgres)),
 three algorithms, and a fully customizable response.
 
 ```ts
@@ -505,6 +512,17 @@ the doer ports) and ships its own `ayepi-<pkg>.md` agent reference:
   (an S3-backed `@ayepi/files` store **and** native presigner). Every SDK call is wrapped in
   `@ayepi/core` retry for SQS/S3 throttle resilience; the `@aws-sdk/*` v3 clients are
   optional peers you own (`client.send(command)`).
+- **[`@ayepi/redis`](packages/redis)**, **[`@ayepi/sqlite`](packages/sqlite)**,
+  **[`@ayepi/postgres`](packages/postgres)** — shared backends for multi-process/multi-pod apps:
+  Redis gives a pub/sub `Broker`, an `@ayepi/work` `Store` + `PubSub` and an `@ayepi/cache` store;
+  SQLite (`sqliteBackend(db)`) and Postgres (`postgresBackend(pool)`) give all three
+  `@ayepi/work` ports to spread into `createWork`, plus an `@ayepi/rate` store at their `/rate`
+  subpath (`sqliteRateStore`, `postgresRateStore`).
+- **[`@ayepi/work`](packages/work)**, **[`@ayepi/log`](packages/log)**,
+  **[`@ayepi/push`](packages/push)**, **[`@ayepi/env`](packages/env)**,
+  **[`@ayepi/stress`](packages/stress)**, **[`@ayepi/context`](packages/context)** — the job
+  queue/workflow engine, structured logging, web push, typed config, a load-test harness, and
+  the agent-docs CLI; see the table above and each package's README.
 
 ## Wire protocol (v0, pre-1.0)
 
@@ -616,7 +634,8 @@ pnpm -r typecheck   # tsc --noEmit per package (incl. example.ts type-regression
 pnpm lint           # eslint (no-explicit-any) + the `as unknown as` cast gate
 pnpm -r build       # tsdown → dual ESM/CJS + d.ts
 pnpm -r test        # vitest (unit, integration, real-socket adapter, zod-free bundle check)
-pnpm --filter ayepi test:coverage        # coverage report (v8)
+pnpm --filter @ayepi/core test:coverage  # coverage report (v8)
+pnpm -r publint     # package.json / exports checks per package
 pnpm smoke          # run the executable specification → "all good ⚡"
 ```
 
@@ -626,7 +645,7 @@ audio uploads (`duplex: 'half'`), `FormData` file uploads, Server-Sent Events, N
 duplex, and WebSocket streaming — driven both by raw `fetch` and by the real `ayepi`
 client + `wsTransport`.
 
-`packages/ayepi/example.ts` is the **executable specification**: it exercises
+`packages/core/example.ts` is the **executable specification**: it exercises
 every feature, doubles as the compile-time type-test suite (`Expect<Equal<…>>` +
 `@ts-expect-error` negatives), and prints `all good ⚡` when the runtime smoke
 suite passes. When this doc and the example disagree, the example wins.
