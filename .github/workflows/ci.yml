@@ -1,24 +1,36 @@
 name: CI
 
+# Every job runs on the repo's self-hosted Windows runner (bagend-ayepi, D:\actions-runner-ayepi on BagEnd). Its
+# launcher (start-runner.ps1) puts Node 22, pnpm 11, MinGit, Git Bash and Docker Desktop first on PATH, so the jobs
+# use the machine's toolchain instead of setup-node / pnpm/action-setup.
+#
+# The repo is public: a pull_request trigger would run a fork's code on that machine, so CI runs only on pushes to
+# main and by hand (workflow_dispatch).
+#
+# Containers: GitHub `services:` need a Linux runner, so the Postgres job starts its own container with `docker run`
+# (named and port-mapped per run, removed in an always() step). The Redis and LocalStack suites start theirs through
+# testcontainers (random host ports, removed by the suite and testcontainers' reaper).
 on:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Install Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
+      - name: Toolchain
+        run: node -v && pnpm -v && git --version
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -52,30 +64,22 @@ jobs:
   # already unit-tested under Node (mocked globals) in the job above; these run the
   # actual serve() on a real port under Bun/Deno. continue-on-error until verified.
   bun:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - uses: oven-sh/setup-bun@v2
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
       - run: bun packages/bun/e2e.ts
 
   deno:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -83,17 +87,13 @@ jobs:
       - run: pnpm --filter @ayepi/core build
       - run: deno run -A --node-modules-dir packages/deno/e2e.ts
 
-  # Real-Redis integration (testcontainers spins Redis via the runner's Docker): the broker
+  # Real-Redis integration (testcontainers spins Redis via Docker Desktop): the broker
   # plus the @ayepi/redis work Store / PubSub and cache backends, and @ayepi/rate's store.
   redis-integration:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
       - run: pnpm --filter @ayepi/work build
@@ -101,18 +101,40 @@ jobs:
       - run: pnpm --filter @ayepi/redis test:integration
       - run: pnpm --filter @ayepi/rate test:integration
 
-  # Real S3 + SQS integration for @ayepi/aws (testcontainers spins LocalStack via Docker).
+  # Real S3 + SQS integration for @ayepi/aws (testcontainers spins LocalStack via Docker Desktop).
   localstack-integration:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
       - run: pnpm --filter @ayepi/work build
       - run: pnpm --filter @ayepi/files build
       - run: pnpm --filter @ayepi/aws test:integration
+
+  # Real-Postgres integration for @ayepi/postgres: a postgres:16 container of this run (its own name and a free host
+  # port), reached through AYEPI_POSTGRES_URL and removed whatever the outcome.
+  postgres-integration:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
+    env:
+      PG_CONTAINER: ayepi-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pnpm install --frozen-lockfile
+      - name: Start Postgres 16
+        run: |
+          docker run -d --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=ayepi -p 127.0.0.1::5432 postgres:16
+          port=$(docker port "$PG_CONTAINER" 5432/tcp | head -n 1 | sed 's/.*://')
+          # the init server listens on the socket only; ready over TCP means the real server is up
+          for i in $(seq 1 90); do
+            if docker exec "$PG_CONTAINER" pg_isready -q -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U postgres
+          echo "AYEPI_POSTGRES_URL=postgres://postgres:ayepi@127.0.0.1:$port/postgres" >> "$GITHUB_ENV"
+      - run: pnpm --filter @ayepi/core build && pnpm --filter @ayepi/work build && pnpm --filter @ayepi/rate build && pnpm --filter @ayepi/postgres test:integration
+      - name: Remove Postgres
+        if: always()
+        run: docker rm -f "$PG_CONTAINER" || true
