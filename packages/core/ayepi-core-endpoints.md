@@ -189,6 +189,26 @@ literally named **`body`** — so `'body'` is rejected as a files key. A file sc
 *input* accepts `undefined` (e.g. `z.file().optional()`) becomes an optional `data` key. An
 array schema (`z.array(z.file())`) collects all parts for that field.
 
+### Request bodies the server can't read
+
+The server reads a body by what the endpoint declares (`body` + `bodyEncoding`, `files`, a typed
+`streamIn`), not by the request's `Content-Type`. A body it can't read is a client error: `400`
+with the standard envelope and a plain message — the parser's own message is never sent.
+
+| Request | Response |
+| --- | --- |
+| JSON body that isn't valid JSON (any `Content-Type`, multipart included) | `400 { error: { code: 'BAD_REQUEST', message: "The request body isn't valid JSON." } }` |
+| `files` endpoint whose body isn't multipart form data | `400 BAD_REQUEST`, `"The request body isn't valid multipart form data."` |
+| `files` endpoint whose `body` field isn't valid JSON | `400 BAD_REQUEST`, `"The request body isn't valid JSON."` |
+| Typed `streamIn` with an NDJSON line that isn't valid JSON | `400 BAD_REQUEST`, `"A request body item isn't valid JSON."` (when nothing has been streamed back yet) |
+| Empty JSON body | read as `undefined`: an optional body reaches the handler as `undefined`; a required one fails the schema → `400 VALIDATION` |
+
+The body is read before the middleware chain, but a read failure is raised at the chain's end —
+where the handler would run — so middleware runs first (an auth middleware's `401` wins over a bad
+body) and middleware that wraps `io.next()` sees the `ApiError` like any other client error.
+`io.body` is `undefined` for such a request. Core sets no body-size limit; cap request size in the
+proxy in front of the server.
+
 ### `headers` and `cookies`
 
 Typed request `headers` (lowercase keys) and `cookies` are **separate kinds**, parsed

@@ -129,9 +129,10 @@ ws:
 - `io.ws` — present only over ws: `io.ws.id` is the frame id (the real per-call request id),
   `io.ws.data` the raw frame payload, `io.ws.conn` the connection.
 - `io.body` — the raw, **pre-validation** body: the parsed JSON / urlencoded-form object (or a
-  multipart request's non-file fields), the ws call's data, or `undefined` when there's none.
-  Read it to derive idempotency/cache keys, sign or log the payload; the typed, validated body
-  still reaches the handler as `data`.
+  multipart request's non-file fields), the ws call's data, or `undefined` when there's none
+  or the body couldn't be read (that request then fails with `400 BAD_REQUEST` once the chain
+  reaches the handler — see `ayepi-core-endpoints.md`). Read it to derive idempotency/cache keys,
+  sign or log the payload; the typed, validated body reaches the handler as `data`.
 - `io.signal` — abort signal (HTTP request signal, or the ws call's per-frame signal).
 - `io.setHeader(name, value)` / `io.status(code)` — set the response header/status. Over ws
   `io.status` sets the result frame's `$status` (headers are collected but not applied). These

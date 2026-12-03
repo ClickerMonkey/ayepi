@@ -686,6 +686,27 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
     return payload;
   }
 
+  /** The request input read off the body: the raw (pre-validation) body, files, or the inbound stream. */
+  interface ReadBody {
+    readonly rawBody: unknown;
+    readonly rawFiles: Bag | null;
+    readonly stream?: ReadableStream<Uint8Array> | AsyncIterable<unknown>;
+  }
+  /** A body read failure, held until the chain's terminal step raises it. */
+  interface BodyError {
+    readonly err: unknown;
+  }
+  const BAD_JSON = "The request body isn't valid JSON.";
+  const BAD_JSON_ITEM = "A request body item isn't valid JSON.";
+  /** `JSON.parse` whose syntax error is a `400 BAD_REQUEST` carrying `message`. */
+  function parseJson(text: string, message: string): unknown {
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw reject(400, 'BAD_REQUEST', message);
+    }
+  }
+
   async function parseFiles(e: NormalizedEp, form: FormData): Promise<{ files: Bag; body: unknown }> {
     const files: Bag = {};
     for (const [key, schema] of Object.entries(e.def.cfg.files ?? {})) {
@@ -695,8 +716,41 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
       files[key] = schema.parse(raw);
     }
     const rawBody = form.get('body');
-    const body = typeof rawBody === 'string' ? JSON.parse(rawBody) : undefined;
+    const body = typeof rawBody === 'string' ? parseJson(rawBody, BAD_JSON) : undefined;
     return { files, body };
+  }
+
+  /**
+   * Read the request body an endpoint declares, before the middleware chain runs. A body the
+   * server cannot read is the client's fault, so it is a `400 BAD_REQUEST` with a plain message
+   * (the parser's own message is never sent). An empty JSON body reads as `undefined`, which the
+   * body schema then accepts or rejects (`400 VALIDATION`).
+   */
+  async function readBody(e: NormalizedEp, req: Request): Promise<ReadBody> {
+    const c = e.def.cfg;
+    if (c.streamIn) {
+      const body = req.body ?? new ReadableStream<Uint8Array>({ start: (ctl) => ctl.close() });
+      return { rawBody: undefined, rawFiles: null, stream: e.itemsIn ? decodeItems(body, c.streamIn as z.ZodType) : body };
+    }
+    if (e.f.length > 0) {
+      const form = await req.formData().catch(() => {
+        throw reject(400, 'BAD_REQUEST', "The request body isn't valid multipart form data.");
+      });
+      const parsed = await parseFiles(e, form);
+      return { rawBody: parsed.body, rawFiles: parsed.files };
+    }
+    if (!c.body) {return { rawBody: undefined, rawFiles: null };}
+    const text = await req.text();
+    if (e.bodyEnc === 'urlencoded') {
+      const form = new URLSearchParams(text);
+      const obj: Bag = {};
+      for (const k of new Set(form.keys())) {
+        const all = form.getAll(k);
+        obj[k] = all.length === 1 ? all[0] : all;
+      }
+      return { rawBody: obj, rawFiles: null };
+    }
+    return { rawBody: text.trim() === '' ? undefined : parseJson(text, BAD_JSON), rawFiles: null };
   }
 
   function queryToObject(e: NormalizedEp, sp: URLSearchParams): Bag {
@@ -720,10 +774,11 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
     streamCtl: StreamCtl | undefined,
     meta: ResponseMeta | undefined,
     signal: AbortSignal | undefined,
-    chainCtx: { readonly transport: Transport; readonly ws?: WsFrameInfo },
+    chainCtx: { readonly transport: Transport; readonly ws?: WsFrameInfo; readonly bodyError?: BodyError },
   ): Promise<unknown> {
     const route: RouteInfo = { kind: 'endpoint', name: e.name, method: e.method, path: e.path, ws: e.ws };
     return runChain(boundChains.get(e)!, req, rawParams, async (ctx, loaderVals) => {
+      if (chainCtx.bodyError) {throw chainCtx.bodyError.err;}
       const c = e.def.cfg;
       const cfgParamKeys = (objectKeys(c.params) ?? []).filter((k) => !e.loaders.has(k) && !e.tplSchemas.has(k));
       const picked: Bag = {};
@@ -859,11 +914,11 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
         while ((nl = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, nl);
           buf = buf.slice(nl + 1);
-          if (line.trim()) {yield schema.parse(JSON.parse(line));}
+          if (line.trim()) {yield schema.parse(parseJson(line, BAD_JSON_ITEM));}
         }
       }
       buf += dec.decode();
-      if (buf.trim()) {yield schema.parse(JSON.parse(buf));}
+      if (buf.trim()) {yield schema.parse(parseJson(buf, BAD_JSON_ITEM));}
     } finally {
       await reader.cancel().catch(() => {});
     }
@@ -1018,29 +1073,16 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
       try {
         const rawParams: Record<string, unknown> = { ...matched };
         const c = e.def.cfg;
-        let rawBody: unknown;
-        let rawFiles: Bag | null = null;
-        let stream: ReadableStream<Uint8Array> | AsyncIterable<unknown> | undefined;
-        if (c.streamIn) {
-          const body = req.body ?? new ReadableStream<Uint8Array>({ start: (ctl) => ctl.close() });
-          stream = e.itemsIn ? decodeItems(body, c.streamIn as z.ZodType) : body;
-        } else if (e.f.length > 0) {
-          const parsed = await parseFiles(e, await req.formData());
-          rawFiles = parsed.files;
-          rawBody = parsed.body;
-        } else if (c.body) {
-          if (e.bodyEnc === 'urlencoded') {
-            const form = new URLSearchParams(await req.text());
-            const obj: Bag = {};
-            for (const k of new Set(form.keys())) {
-              const all = form.getAll(k);
-              obj[k] = all.length === 1 ? all[0] : all;
-            }
-            rawBody = obj;
-          } else {
-            rawBody = await req.json();
-          }
+        /* a body read failure is held and raised inside the chain (after middleware runs), so
+           wrapping middleware sees it as the request's error, like any other client error */
+        let read: ReadBody = { rawBody: undefined, rawFiles: null };
+        let bodyError: BodyError | undefined;
+        try {
+          read = await readBody(e, req);
+        } catch (err) {
+          bodyError = { err };
         }
+        const { rawBody, rawFiles, stream } = read;
         const rawQuery = queryToObject(e, url.searchParams);
         const meta = makeMeta();
 
@@ -1057,7 +1099,7 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
             if (meta.committed) {throw new Error('$length must be called before streaming starts');}
             meta.length = totalBytes;
           };
-          const handlerDone = invoke(e, req, rawParams, rawQuery, rawBody, rawFiles, stream, { out: t.writable, download, length }, meta, undefined, { transport: 'http' });
+          const handlerDone = invoke(e, req, rawParams, rawQuery, rawBody, rawFiles, stream, { out: t.writable, download, length }, meta, undefined, { transport: 'http', bodyError });
           const winner = await Promise.race([
             t.firstWrite.then(() => ({ kind: 'wrote' }) as const),
             handlerDone.then(
@@ -1124,7 +1166,7 @@ export function server<S extends AnySpec, const H extends readonly { readonly __
           return new Response(body, { status: meta.status ?? 200, headers });
         }
 
-        const result = await invoke(e, req, rawParams, rawQuery, rawBody, rawFiles, stream, undefined, meta, undefined, { transport: 'http' });
+        const result = await invoke(e, req, rawParams, rawQuery, rawBody, rawFiles, stream, undefined, meta, undefined, { transport: 'http', bodyError });
         if (result instanceof Response) {return result;} // middleware short-circuit
         meta.committed = true;
         const headers = new Headers(meta.headers);
