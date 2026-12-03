@@ -35,14 +35,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # build first: packages typecheck against their dependencies' dist/ declarations
+      - name: Build (dual ESM/CJS + d.ts)
+        run: pnpm -r build
+
       - name: Typecheck (incl. example.ts type-regression suite)
         run: pnpm -r typecheck
 
       - name: Lint (eslint + cast gate)
         run: pnpm lint
-
-      - name: Build (dual ESM/CJS + d.ts)
-        run: pnpm -r build
 
       - name: Unit + integration tests (incl. zod-free client bundle check)
         run: pnpm -r test
@@ -69,7 +70,14 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      # (setup-bun symlinks bunx, which Windows refuses without Developer Mode: the release zip instead)
+      - name: Install Bun (latest release, into this job's temp)
+        run: |
+          dir="$(cygpath -u "$RUNNER_TEMP")/bun"
+          curl -fsSL -o "$dir.zip" --create-dirs https://github.com/oven-sh/bun/releases/latest/download/bun-windows-x64.zip
+          unzip -qo "$dir.zip" -d "$dir"
+          cygpath -w "$dir/bun-windows-x64" >> "$GITHUB_PATH"
+      - run: bun --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
       - run: bun packages/bun/e2e.ts
@@ -80,12 +88,17 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
+      # (setup-deno's Windows PowerShell unzip rejects its extensionless download: the release zip instead)
+      - name: Install Deno 2 (latest release, into this job's temp)
+        run: |
+          dir="$(cygpath -u "$RUNNER_TEMP")/deno"
+          curl -fsSL -o "$dir.zip" --create-dirs https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+          unzip -qo "$dir.zip" -d "$dir"
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+      - run: deno --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
-      - run: deno run -A --node-modules-dir packages/deno/e2e.ts
+      - run: deno run -A --node-modules-dir=manual packages/deno/e2e.ts
 
   # Real-Redis integration (testcontainers spins Redis via Docker Desktop): the broker
   # plus the @ayepi/redis work Store / PubSub and cache backends, and @ayepi/rate's store.

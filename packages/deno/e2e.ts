@@ -1,6 +1,6 @@
 /**
  * Real-runtime smoke for the Deno adapter. Run with:
- * `deno run -A --node-modules-dir packages/deno/e2e.ts`. Serves an app on a real
+ * `deno run -A --node-modules-dir=manual packages/deno/e2e.ts` (the pnpm-installed node_modules, untouched). Serves an app on a real
  * port, exercises HTTP + a WebSocket round-trip using Deno's native
  * `fetch`/`WebSocket`, and exits non-zero on failure. The `deno` CI job runs
  * this; the glue is also unit-tested under Node (test/serve.test.ts).
