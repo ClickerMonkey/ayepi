@@ -68,6 +68,15 @@ export interface RedisBrokerOptions {
   readonly onError?: (error: unknown) => void;
 }
 
+/** A Redis {@link Broker} that says when it is subscribed. */
+export interface RedisBroker extends Broker {
+  /**
+   * Settles once Redis has confirmed the subscription, so what other instances publish after that is heard.
+   * Resolved before the first `subscribe`; rejects when subscribing failed.
+   */
+  readonly listening: Promise<void>;
+}
+
 /**
  * Create a Redis pub/sub {@link Broker}.
  *
@@ -75,12 +84,13 @@ export interface RedisBrokerOptions {
  *                 connection is derived via `client.duplicate()` unless you pass
  *                 `opts.subscriber`).
  */
-export function redisBroker(client: RedisLike, opts: RedisBrokerOptions = {}): Broker {
+export function redisBroker(client: RedisLike, opts: RedisBrokerOptions = {}): RedisBroker {
   const channel = opts.channel ?? 'ayepi';
   const sub = opts.subscriber ?? client.duplicate();
   const listeners = new Set<(message: string) => void>();
   const onError = opts.onError;
   let wired = false;
+  let listening: Promise<void> = Promise.resolve();
 
   const wire = (): void => {
     if (wired) {return;}
@@ -100,12 +110,16 @@ export function redisBroker(client: RedisLike, opts: RedisBrokerOptions = {}): B
       client.on('error', onError);
     }
     // subscribe once; ioredis re-subscribes automatically across reconnects
-    Promise.resolve()
+    listening = Promise.resolve()
       .then(() => sub.subscribe(channel))
-      .catch((err: unknown) => onError?.(err));
+      .then(() => undefined);
+    listening.catch((err: unknown) => onError?.(err));
   };
 
   return {
+    get listening() {
+      return listening;
+    },
     publish(message) {
       return Promise.resolve()
         .then(() => client.publish(channel, message))
@@ -132,6 +146,6 @@ export function redisBroker(client: RedisLike, opts: RedisBrokerOptions = {}): B
  * `{ store: redisStore(c), pubsub: redisPubSub(c) }` reads cleanly. Best-effort: it wakes
  * distributed waiters; the engine's store-poll fallback covers a silent channel.
  */
-export function redisPubSub(client: RedisLike, opts: RedisBrokerOptions = {}): PubSub {
+export function redisPubSub(client: RedisLike, opts: RedisBrokerOptions = {}): PubSub & RedisBroker {
   return redisBroker(client, opts);
 }

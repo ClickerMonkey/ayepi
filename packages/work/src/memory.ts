@@ -18,8 +18,9 @@
 
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { Backend, Store, PubSub, PulledWork, Queue, QueueFilter, QueueHold, QueuedItem, QueueListOptions, QueueRemoveFilter } from './ports';
-import { assertRemoveFilter, DEFAULT_LIST_LIMIT, mergeTags, queuePriority, type QueueClassifier } from './tags';
+import type { Backend, Store, PubSub, PulledWork, Queue, QueueFilter, QueueHold, QueuedItem, QueueListOptions, QueueRemoveFilter, QueueUpdate, RemovedItem, StoreKeysOptions } from './ports';
+import { assertRemoveFilter, compareQueued, DEFAULT_LIST_LIMIT, listCursor, mergeTags, parseListCursor, queuePriority, type QueueClassifier, type QueuePosition } from './tags';
+import { assertDeletePrefix } from './prefix';
 import { uuid, type Clock } from './internal';
 
 /** Options shared by the in-memory ports (mainly the injectable clock). */
@@ -54,15 +55,27 @@ const nodeQueueFs: QueueFsLike = {
 
 /* ---- pub/sub ---- */
 
+/** Options for {@link memoryPubSub}. */
+export interface MemoryPubSubOptions {
+  /** Observe a listener that threw (default: ignored). It never stops the other listeners or fails the publish. */
+  readonly onError?: (err: unknown) => void;
+}
+
 /**
  * In-process {@link PubSub} (the `localBroker` shape). Share one instance across
  * engines to fan a publish out to every "pod".
  */
-export function memoryPubSub(): PubSub {
+export function memoryPubSub(opts: MemoryPubSubOptions = {}): PubSub {
   const listeners = new Set<(m: string) => void>();
   return {
     publish(m) {
-      for (const l of [...listeners]) {l(m);} // copy: a listener may unsubscribe mid-dispatch
+      for (const l of [...listeners]) { // copy: a listener may unsubscribe mid-dispatch
+        try {
+          l(m);
+        } catch (err) {
+          opts.onError?.(err);
+        }
+      }
     },
     subscribe(l) {
       listeners.add(l);
@@ -108,6 +121,19 @@ export function memoryStore(opts: MemoryOptions = {}): Store {
       map.set(key, { value: String(cur), expires: ttl ? now() + ttl : undefined });
       return cur;
     },
+    keys: (prefix, o: StoreKeysOptions = {}) =>
+      [...map.keys()]
+        .filter((key) => key.startsWith(prefix) && (o.after === undefined || key > o.after) && live(key))
+        .sort()
+        .slice(0, o.limit ?? DEFAULT_LIST_LIMIT),
+    deletePrefix: (prefix) => {
+      assertDeletePrefix(prefix);
+      let gone = 0;
+      for (const key of [...map.keys()]) {
+        if (key.startsWith(prefix) && map.delete(key)) {gone += 1;}
+      }
+      return gone;
+    },
   };
 }
 
@@ -127,6 +153,8 @@ interface QItem {
   dedupeKey?: string;
   /** Position in push order. */
   seq?: number;
+  /** When it was pushed (epoch ms). */
+  createdAt?: number;
   /** Lease order, higher first (absent = 0). */
   priority?: number;
   tags?: string[];
@@ -148,7 +176,10 @@ export interface MemoryQueue extends Queue {
   count(filter?: QueueFilter): number;
   countBy(prefix: string): Record<string, number>;
   list(options?: QueueListOptions): QueuedItem[];
-  remove(filter: QueueRemoveFilter): string[];
+  update(id: string, changes: QueueUpdate): boolean;
+  remove(filter: QueueRemoveFilter): RemovedItem[];
+  /** How many bodies are dead-lettered. */
+  deadCount(): number;
   /** Lease up to `max` visible items (synchronous — reclaims expired leases first). */
   pop(max: number, visibility: number): PulledWork[];
   /** Items currently moved to the dead-letter sink. */
@@ -255,6 +286,7 @@ export function memoryQueue(opts: MemoryQueueOptions = {}): MemoryQueue {
           i.visibleAt = now();
         }
         i.seq ??= seq + 1;
+        i.createdAt ??= i.visibleAt;
         seq = Math.max(seq, i.seq);
         items.push(i);
       }
@@ -268,24 +300,32 @@ export function memoryQueue(opts: MemoryQueueOptions = {}): MemoryQueue {
 
   const isHeld = (i: QItem): boolean => held.size > 0 && (i.tags?.some((t) => held.has(t)) ?? false);
   const liveLease = (i: QItem, t: number): boolean => i.leaseToken !== undefined && i.leaseUntil !== undefined && i.leaseUntil > t;
+  const position = (i: QItem): QueuePosition => ({ id: i.seq!, priority: i.priority ?? 0, visibleAt: i.leaseToken ? i.leaseUntil! : i.visibleAt });
   const matches = (i: QItem, f: QueueFilter, t: number): boolean => {
     const has = (tag: string): boolean => i.tags?.includes(tag) ?? false;
     if (f.tags && !f.tags.every(has)) {return false;}
     if (f.anyTag && !f.anyTag.some(has)) {return false;}
     const leased = liveLease(i, t);
     if (f.leased !== undefined && f.leased !== leased) {return false;}
+    const { priority, visibleAt } = position(i);
+    if (f.minPriority !== undefined && priority < f.minPriority) {return false;}
+    if (f.maxPriority !== undefined && priority > f.maxPriority) {return false;}
+    if (f.visibleAfter !== undefined && visibleAt <= f.visibleAfter) {return false;}
+    if (f.visibleBefore !== undefined && visibleAt >= f.visibleBefore) {return false;}
     return f.visible === undefined || f.visible === (!leased && i.visibleAt <= t);
   };
-  const describe = (i: QItem, t: number, bodies: boolean): QueuedItem => {
-    const leased = liveLease(i, t);
+  const describe = (i: QItem, t: number, o: QueueListOptions): QueuedItem => {
+    const at = position(i);
     return {
       id: String(i.seq),
       tags: [...(i.tags ?? [])],
-      priority: i.priority ?? 0,
+      priority: at.priority,
       attempt: i.leaseToken ? i.attempt + 1 : i.attempt, // a token (live or lapsed) is a delivery not yet counted
-      leased,
-      visibleAt: i.leaseToken ? i.leaseUntil! : i.visibleAt,
-      ...(bodies ? { body: i.body } : {}),
+      leased: liveLease(i, t),
+      visibleAt: at.visibleAt,
+      createdAt: i.createdAt!,
+      cursor: listCursor(o.order ?? 'id', at),
+      ...(o.bodies ? { body: i.body } : {}),
     };
   };
 
@@ -296,7 +336,8 @@ export function memoryQueue(opts: MemoryQueueOptions = {}): MemoryQueue {
       if (o?.dedupeKey && items.some((i) => i.dedupeKey === o.dedupeKey)) {return;}
       const tags = mergeTags(o?.tags, opts.classify?.(body));
       const priority = opts.priority === false ? 0 : queuePriority(o?.priority);
-      items.push({ body, visibleAt: now() + (o?.delay ?? 0), attempt: 0, dedupeKey: o?.dedupeKey, seq: ++seq, ...(priority ? { priority } : {}), ...(tags.length ? { tags } : {}) });
+      const t = now();
+      items.push({ body, visibleAt: t + (o?.delay ?? 0), attempt: 0, dedupeKey: o?.dedupeKey, seq: ++seq, createdAt: t, ...(priority ? { priority } : {}), ...(tags.length ? { tags } : {}) });
       persist();
     },
     pop(max, visibility) {
@@ -372,19 +413,31 @@ export function memoryQueue(opts: MemoryQueueOptions = {}): MemoryQueue {
     },
     list(o = {}) {
       const t = now();
-      const after = Number(o.after ?? 0);
+      const order = o.order ?? 'id';
+      const after = o.after === undefined ? undefined : parseListCursor(order, o.after);
       return items
-        .filter((i) => i.seq! > after && matches(i, o, t)) // items stay in push (seq) order
+        .filter((i) => matches(i, o, t) && (!after || compareQueued(order, position(i), after) > 0))
+        .sort((a, b) => compareQueued(order, position(a), position(b)))
         .slice(0, o.limit ?? DEFAULT_LIST_LIMIT)
-        .map((i) => describe(i, t, o.bodies === true));
+        .map((i) => describe(i, t, o));
     },
+    update(id, changes) {
+      const i = items.find((x) => String(x.seq) === id);
+      if (!i || liveLease(i, now())) {return false;}
+      if (changes.body !== undefined) {i.body = changes.body;}
+      if (changes.tags !== undefined) {i.tags = mergeTags(changes.tags);}
+      if (changes.priority !== undefined && opts.priority !== false) {i.priority = queuePriority(changes.priority);}
+      persist();
+      return true;
+    },
+    deadCount: () => dead.length,
     remove(filter) {
       assertRemoveFilter(filter);
       const t = now();
       const gone = items.filter((i) => matches(i, { tags: filter.tags, anyTag: filter.anyTag, leased: false }, t)).slice(0, filter.limit ?? items.length);
       for (const i of gone) {items.splice(items.indexOf(i), 1);}
       if (gone.length) {persist();}
-      return gone.map((i) => i.body);
+      return gone.map((i) => ({ id: String(i.seq), body: i.body, tags: [...(i.tags ?? [])] }));
     },
   };
 }

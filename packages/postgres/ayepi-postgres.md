@@ -75,16 +75,20 @@ returns), so a table that does not match fails loudly.
 | Pool use | By |
 |---|---|
 | `pool.query` (single statements, autocommit) | every queue and store operation, `publish`, polling |
-| one client held while subscribed | `postgresPubSub` (`LISTEN`) |
+| **one client held while anything is subscribed** | `postgresPubSub` (`LISTEN`), shared by every pub/sub on the pool |
 | one client per transaction | migrations, each `postgresRateStore` hit and `reset` |
 
-Size the pool for the work engine's concurrency plus one connection per subscribed `postgresPubSub`.
+> **Pool size.** Listening keeps one of the pool's connections for as long as anyone is subscribed, however many
+> pub/subs (channels) share the pool. Give the pool a `max` of at least 2, sized for the work engine's
+> concurrency plus that one; a pool of 1 would leave nothing for queries. Each *separate* pool listens on its own.
+> To keep listening out of the pool entirely, pass [`listenClient`](#postgrespubsub).
 
 Options every store takes (`PostgresOptions`):
 
 | Option | Default | |
 |---|---|---|
 | `prefix` | `'ayepi_'` | Prefix of every table (and the pub/sub channel). Letters, digits and `_`, not starting with a digit, at most 40 characters (`Prefix`, a zod schema, checks it; anything else throws). Lower-cased, as Postgres folds unquoted names. |
+| `schema` | the connection's `current_schema()` | Schema of every table, index, the migrations table, the advisory-lock keys and the pub/sub channel. Same characters as a prefix, at most 63 (`Schema`, a zod schema); lower-cased. Created when missing (which needs `CREATE` on the database; an existing schema only needs use of it). |
 | `now` | the server clock | Clock (epoch ms), for tests. Without it every deadline and expiry is computed from the database's `statement_timestamp()`, so replicas with skewed clocks agree. (`postgresRateStore` takes no `now`; it uses the time each hit passes.) |
 
 ## Schema and migrations
@@ -97,7 +101,14 @@ rolls back entirely. `store.ready` settles when the migration is done (and rejec
 operation awaits it, so awaiting `ready` yourself only surfaces a failure at startup instead of on first use.
 `postgresBackend(...).ready` waits for all three.
 
-`migrate(pool, prefix, component, steps)` and `transaction(pool, fn)` are exported for the same pattern in
+**Table checks.** On every start, after migrating, each store compares the columns of its tables (and of the
+migrations table) with what it uses, read from the catalog for exactly the table its statements resolve to. A
+missing column, a column of another type, or an extra `NOT NULL` column without a default rejects `ready` with a
+`PostgresTableError` naming the table and each difference, and records no migration: something else (another
+application, an older backend) owns a table under that prefix. Choose another prefix or schema, or alter or drop
+it. Extra columns that fill themselves are accepted.
+
+`migrate(pool, prefix, component, steps, { schema?, tables? })` and `transaction(pool, fn)` are exported for the same pattern in
 application code: `transaction` checks out a client, runs `fn` between `BEGIN` and `COMMIT`, and on any error
 closes the connection (which rolls the transaction back) and rethrows.
 
@@ -116,8 +127,12 @@ interface PostgresQueue extends Queue, QueueHolds, QueueQueries {   // every ope
   readonly ready: Promise<void>
   reclassify(batch?: number): Promise<number>           // classify items with no tags recorded (default 500)
   size(): Promise<number>                               // items in this queue, leased or not
-  dead(limit?: number): Promise<PostgresDeadLetter[]>   // { body, error, at }, oldest first (default 100)
+  dead(page?: number | { limit?: number; after?: string }): Promise<PostgresDeadLetter[]>  // { id, body, error, at }, oldest first (default 100)
+  deadCount(): Promise<number>
 }
+// push, hold, release, update and remove take an optional last argument: a PgQueryable to run on
+//   push(body, opts?, client?)  hold(tag, info?, client?)  release(tag, client?)
+//   update(id, changes, client?)  remove(filter, client?)
 ```
 
 One row per item: `visible_at` (epoch ms), `lease_token`, `attempt` (receives so far), `dedupe_key`, `priority`
@@ -156,7 +171,8 @@ RETURNING q.id, q.body, q.attempt, q.priority, q.visible_at
   issue is ignored.
 - Durations (`delay`, `visibility`) are whole milliseconds in the database: a fraction (a jittered backoff) rounds
   up, a negative value counts as 0.
-- `deadLetter(body, error)` writes to `<prefix>queue_dead`; `dead(limit?)` reads it back. Dead-lettering and the ack
+- `deadLetter(body, error)` writes to `<prefix>queue_dead`; `dead` pages through it (`after`: the last id of the
+  previous page) and `deadCount` counts it. Dead-lettering and the ack
   that removes the item are two statements: if the ack fails (or the worker dies between them), the item is
   redelivered and may be dead-lettered a second time. That is at-least-once; consumers of `queue_dead` should
   tolerate duplicates.
@@ -175,8 +191,21 @@ const queue = postgresQueue(pool, {
 })
 await queue.hold('tenant:acme', { reason: 'spend cap' })
 await queue.countBy('type:')                                  // { 'type:ingest': 120 }
-await queue.list({ tags: ['run:7'], leased: false })          // { id, tags, priority, attempt, leased, visibleAt }
+await queue.list({ tags: ['run:7'], leased: false })          // { id, tags, priority, attempt, leased, visibleAt, createdAt, cursor }
+await queue.list({ order: 'next', leased: false, limit: 10 }) // what is next in line
+await queue.update(item.id, { tags: [...item.tags, 'run:7'] })
+
+// hold and remove together with the application's own writes
+await transaction(pool, async (c) => {
+  await queue.hold('run:7', undefined, c)
+  const removed = await queue.remove({ tags: ['run:7'] }, c)   // { id, body, tags }
+  await c.query('UPDATE runs SET state = $1 WHERE id = $2', ['stopped', 7])
+})
 ```
+
+A call given a client takes effect when that client's transaction commits; rows it removes or updates stay locked
+until then (pops skip them). `remove` alone leaves the engine's group counters open: for engine work use
+`cancelQueued` with `onRemoved`.
 
 - Tags are indexed with GIN, which serves `count`, `list` and `remove` by tag. `countBy` reads every item of the queue.
 - Holds live in `<prefix>queue_hold`, keyed by queue name and tag. A hold is checked inside the lease statement, so
@@ -199,6 +228,8 @@ interface PostgresStoreOptions extends PostgresOptions {
 
 interface PostgresStore extends Store {   // every operation returns a promise
   readonly ready: Promise<void>
+  keys(prefix: string, options?: { limit?: number; after?: string }): Promise<string[]>  // live keys, byte order
+  deletePrefix(prefix: string, client?: PgQueryable): Promise<number>
   sweep(): Promise<number>               // delete every expired key; resolves to the count
 }
 ```
@@ -211,6 +242,8 @@ interface PostgresStore extends Store {   // every operation returns a promise
 - `increment(key, by, ttl?)` is one `INSERT … ON CONFLICT DO UPDATE … RETURNING` on a `bigint` value: every
   concurrent increment counts, an expired key counts from 0, and a given `ttl` restarts with every increment. `by`
   must be a safe integer; anything else rejects with a `TypeError` before touching the database.
+- `keys` and `deletePrefix` read a key range from an index on `key COLLATE "C"`, so their cost follows the number
+  of matching keys. `deletePrefix` deletes expired keys too and refuses an empty prefix.
 - Expired rows are deleted before every `sweepEvery`-th write, or by `sweep()` (for example on a timer). A sweep
   deletes only rows that are expired when it reaches them: a key revived concurrently (by `set` or a claim) is
   skipped. A failed sweep goes to `onError` and never fails the write that triggered it.
@@ -222,15 +255,17 @@ function postgresPubSub(pool: PgPool, opts?: PostgresPubSubOptions): PostgresPub
 
 interface PostgresPubSubOptions extends PostgresOptions {
   readonly listen?: boolean        // LISTEN for other replicas' messages (default true); false = poll only
+  readonly listenClient?: () => PgListenClient  // listen outside the pool: () => new pg.Client(url)
   readonly poll?: number           // poll interval when not listening, or while reconnecting (ms, default 250)
   readonly retention?: number      // keep messages this long for pollers and catch-up (ms, default 60 000)
   readonly maxBackoff?: number     // longest wait between reconnects (ms, default 5 000; the first is 100)
-  readonly onError?: (err: unknown) => void   // a failed listen, reconnect, poll or prune (all retried)
+  readonly onError?: (err: unknown) => void   // a failed listen, reconnect, poll or prune (all retried); a listener that threw
 }
 
 interface PostgresPubSub extends PubSub {
   readonly ready: Promise<void>
   publish(message: string): Promise<void>
+  readonly listening: Promise<void>   // settles once subscribers receive other replicas' messages
   close(): void   // stop listening and polling, drop subscribers
 }
 ```
@@ -240,9 +275,29 @@ interface PostgresPubSub extends PubSub {
   larger body (Postgres caps a payload just under 8000 bytes) is sent as `<id>:<origin>` and read from the table.
   This process's subscribers hear the message at once; other replicas hear it on commit. Old messages are pruned
   before every 100th publish; a failed prune goes to `onError` and never fails the publish.
-- **Listening** runs while someone is subscribed: one client checked out of the pool runs `LISTEN`, and a
-  subscriber hears only messages published while someone listened. Its own messages come back as notifications
-  and are skipped (each instance has a random origin). The last unsubscribe (or `close`) closes that connection.
+- **Listening** runs while someone is subscribed, and a subscriber hears only messages published from the moment
+  `listening` settles (earlier ones may be missed):
+
+  ```ts
+  pubsub.subscribe(onMessage)
+  await pubsub.listening      // anything published from here on, by any replica, arrives
+  ```
+
+  It settles once the starting position is read and the instance is listening (or polling, if listening failed),
+  resolves at once while nobody is subscribed, and rejects if the migration failed. An instance's own messages come
+  back as notifications and are skipped (each has a random origin).
+- **One connection.** Every pub/sub on the same pool shares one `LISTEN` connection, each on its own channel; the
+  last unsubscribe (or `close`) of all of them closes it. With `listenClient`, that connection is a client of its
+  own, outside the pool: return an **unconnected** client (it is connected, and replaced after a failure, by the
+  pub/sub), and pass the *same function* to every pub/sub that should share it.
+
+  ```ts
+  const listenClient = () => new pg.Client(process.env.DATABASE_URL)
+  const progress = postgresPubSub(pool, { prefix: 'progress_', listenClient })
+  const settings = postgresPubSub(pool, { prefix: 'settings_', listenClient })
+  ```
+- **Listeners are isolated.** One that throws is reported to `onError`; the others still hear the message, and
+  `publish` does not fail.
 - **The cursor.** Each instance keeps the highest id it has handled. A notification for the next id carrying its
   body is delivered as is. A notification without a body, or for an id past the next one (rows in between not read
   yet), reads the table from the cursor up to that id, page by page (500 rows each), so nothing in between is
@@ -269,7 +324,7 @@ interface PostgresPubSub extends PubSub {
 
 ```ts
 function postgresBackend(pool: PgPool, opts?: PostgresBackendOptions): PostgresBackend
-// opts: { prefix?, now?, queue?: { name?, priority?, classify? }, store?: { sweepEvery?, onError? }, pubsub?: { listen?, poll?, retention?, maxBackoff?, onError? } }
+// opts: { prefix?, schema?, now?, queue?: { name?, priority?, classify? }, store?: { sweepEvery?, onError? }, pubsub?: { listen?, listenClient?, poll?, retention?, maxBackoff?, onError? } }
 // → { queue: PostgresQueue; store: PostgresStore; pubsub: PostgresPubSub; ready: Promise<void> }
 ```
 
@@ -282,6 +337,7 @@ function postgresRateStore(pool: PgPool, opts?: PostgresRateStoreOptions): Postg
 
 interface PostgresRateStoreOptions {
   readonly prefix?: string
+  readonly schema?: string
   readonly sweepEvery?: number                 // delete rows no algorithm reads any more, every N hits (default 1000)
   readonly idle?: number                       // keep an idle token bucket at least this long (ms, default 10 min)
   readonly onError?: (err: unknown) => void    // a failed sweep (default: ignored)

@@ -82,16 +82,16 @@ describe('sqliteQueue tags', () => {
     expect(q.countBy('type:')).toEqual({ 'type:x': 2, 'type:y': 1 });
     const page = q.list({ limit: 2 });
     expect(page).toEqual([
-      { id: '1', tags: ['type:x', 'run:1'], priority: 2, attempt: 1, leased: true, visibleAt: c.now() + 100 },
-      { id: '2', tags: ['type:y', 'run:1'], priority: 0, attempt: 0, leased: false, visibleAt: c.now() },
+      { id: '1', tags: ['type:x', 'run:1'], priority: 2, attempt: 1, leased: true, visibleAt: c.now() + 100, createdAt: c.now(), cursor: '1' },
+      { id: '2', tags: ['type:y', 'run:1'], priority: 0, attempt: 0, leased: false, visibleAt: c.now(), createdAt: c.now(), cursor: '2' },
     ]);
     expect(q.list({ after: page[1]!.id, bodies: true }).map((i) => [i.body, i.tags])).toEqual([['c', ['type:x']], ['d', []]]);
-    expect(() => q.list({ after: 'x' })).toThrow('item id');
-    expect(q.remove({ tags: ['run:1'] })).toEqual(['b']);
+    expect(() => q.list({ after: 'x' })).toThrow('not a list cursor');
+    expect(q.remove({ tags: ['run:1'] })).toEqual([{ id: '2', body: 'b', tags: ['type:y', 'run:1'] }]);
     expect(q.remove({ tags: ['run:1'] })).toEqual([]);
     c.advance(100);
     expect(q.list({ tags: ['run:1'] })[0]).toMatchObject({ attempt: 1, leased: false });
-    expect(q.remove({ anyTag: ['type:x'], limit: 1 })).toEqual(['a']);
+    expect(q.remove({ anyTag: ['type:x'], limit: 1 }).map((i) => i.body)).toEqual(['a']);
     q.ack(leased!);
     expect(q.size()).toBe(2);
     expect(() => q.remove({})).toThrow('tag filter');
@@ -120,6 +120,7 @@ describe('sqliteQueue tags', () => {
         INSERT INTO ayepi_queue (name, body, visible_at) VALUES ('default', 'kept', 0);`);
       const q = sqliteQueue(db!);
       sqliteQueue(again!); // a second process finds them there
+      expect(q.list()[0]).toMatchObject({ createdAt: 0 }); // filled from visible_at
       q.push('urgent', { priority: 1 });
       expect(bodies(q)).toEqual(['urgent', 'kept']);
       expect(db!.prepare("SELECT name FROM sqlite_master WHERE name = 'ayepi_queue_ready'").all()).toEqual([]);

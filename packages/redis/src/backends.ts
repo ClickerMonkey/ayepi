@@ -11,7 +11,7 @@
 
 import { retry } from '@ayepi/core';
 import type { RetryOptions } from '@ayepi/core';
-import type { Store } from '@ayepi/work';
+import type { Store, StoreKeysOptions } from '@ayepi/work';
 import type { CacheStore, CacheEntry } from '@ayepi/cache';
 
 /**
@@ -50,13 +50,32 @@ function makeRun(opts: ResilientOptions): <T>(fn: () => Promise<T>) => Promise<T
   return <T>(fn: () => Promise<T>): Promise<T> => retry<T>(fn, { ...opts.retry, onError: (err) => report(err) });
 }
 
+const SCAN_COUNT = 256;
+/** Keys a `keys` page holds by default (`@ayepi/work` is a type-only peer, so its constant is repeated here). */
+const KEYS_PAGE = 100;
+/** A string as a `SCAN MATCH` pattern that matches only itself. */
+const literal = (s: string): string => s.replace(/[*?[\]\\]/g, '\\$&');
+
+/** Every key matching `pattern`, once each (`SCAN` may repeat one). */
+async function scanKeys(client: RedisCommandClient, pattern: string): Promise<string[]> {
+  const keys = new Set<string>();
+  let cursor = '0';
+  do {
+    const [next, batch] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', SCAN_COUNT);
+    for (const k of batch) {keys.add(k);}
+    cursor = next;
+  } while (cursor !== '0');
+  return [...keys];
+}
+
 /** Options for {@link redisStore}. */
 export interface RedisStoreOptions extends ResilientOptions {}
 
 /**
  * A Redis-backed `@ayepi/work` {@link Store}: `get`/`set` (with `PX` TTL), `delete`,
  * `setIfNotExists` (`SET NX`, the CAS atom behind every claim), and `increment` (`INCRBY`,
- * the group counter). Pair with {@link redisPubSub} and a durable queue.
+ * the group counter), and `keys`/`deletePrefix`, which walk the keyspace with `SCAN` (every page of `keys` reads all
+ * matching keys: Redis keeps no key order). Pair with {@link redisPubSub} and a durable queue.
  *
  * @example
  * ```ts
@@ -68,7 +87,25 @@ export interface RedisStoreOptions extends ResilientOptions {}
 export function redisStore(client: RedisCommandClient, opts: RedisStoreOptions = {}): Store {
   const ns = opts.prefix ?? '';
   const run = makeRun(opts);
+  const matching = (prefix: string): Promise<string[]> => scanKeys(client, `${literal(ns + prefix)}*`);
   return {
+    keys: (prefix, o: StoreKeysOptions = {}) =>
+      run(async () =>
+        (await matching(prefix))
+          .map((k) => k.slice(ns.length))
+          .filter((k) => o.after === undefined || k > o.after)
+          .sort()
+          .slice(0, o.limit ?? KEYS_PAGE),
+      ),
+    deletePrefix: async (prefix) => {
+      if (!prefix) {throw new Error('deletePrefix needs a non-empty prefix');}
+      return run(async () => {
+        const keys = await matching(prefix);
+        let gone = 0;
+        for (let i = 0; i < keys.length; i += SCAN_COUNT) {gone += await client.del(...keys.slice(i, i + SCAN_COUNT));}
+        return gone;
+      });
+    },
     get: (key) => run(async () => (await client.get(ns + key)) ?? undefined),
     set: (key, value, ttl) =>
       run(async () => {
@@ -108,16 +145,7 @@ export function redisCache(client: RedisCommandClient, opts: RedisCacheOptions =
   const ns = opts.prefix ?? 'ayepi:cache:';
   const now = opts.now ?? Date.now;
   const run = makeRun(opts);
-  const scanKeys = async (): Promise<string[]> => {
-    const keys: string[] = [];
-    let cursor = '0';
-    do {
-      const [next, batch] = await client.scan(cursor, 'MATCH', `${ns}*`, 'COUNT', 256);
-      keys.push(...batch);
-      cursor = next;
-    } while (cursor !== '0');
-    return keys;
-  };
+  const entries = (): Promise<string[]> => scanKeys(client, `${ns}*`);
   return {
     get: (key) =>
       run(async () => {
@@ -131,13 +159,13 @@ export function redisCache(client: RedisCommandClient, opts: RedisCacheOptions =
     delete: (key) => run(async () => (await client.del(ns + key)) > 0),
     clear: () =>
       run(async () => {
-        const keys = await scanKeys();
+        const keys = await entries();
         if (keys.length) {await client.del(...keys);}
       }),
     invalidate: (pred) =>
       run(async () => {
         const remove: string[] = [];
-        for (const k of await scanKeys()) {
+        for (const k of await entries()) {
           const raw = await client.get(k);
           if (!raw) {continue;} // expired between scan and read
           const e = JSON.parse(raw) as CacheEntry;

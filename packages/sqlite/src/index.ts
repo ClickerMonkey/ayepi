@@ -25,10 +25,10 @@ import { sqliteQueue, type SqliteQueue, type SqliteQueueOptions } from './queue'
 import { sqliteStore, type SqliteStore, type SqliteStoreOptions } from './store';
 import { sqlitePubSub, type SqlitePubSub, type SqlitePubSubOptions } from './pubsub';
 
-export { atomic, DEFAULT_PREFIX, Prefix } from './db';
-export type { SqlValue, SqliteDatabase, SqliteStatement, SqliteOptions } from './db';
+export { atomic, DEFAULT_PREFIX, Prefix, SqliteTableError } from './db';
+export type { SqlValue, SqliteDatabase, SqliteStatement, SqliteOptions, TableColumns } from './db';
 export { sqliteQueue } from './queue';
-export type { SqliteQueue, SqliteQueueOptions, SqliteDeadLetter } from './queue';
+export type { SqliteQueue, SqliteQueueOptions, SqliteDeadLetter, SqliteDeadPage } from './queue';
 export { sqliteStore } from './store';
 export type { SqliteStore, SqliteStoreOptions } from './store';
 export { sqlitePubSub } from './pubsub';

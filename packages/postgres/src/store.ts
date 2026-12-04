@@ -10,8 +10,9 @@
  */
 
 import { z } from 'zod';
-import type { Store } from '@ayepi/work';
-import { every, migrate, ms, NOW, resolveOptions, started, type PgPool, type PostgresOptions, type PostgresReady } from './db';
+import type { Store, StoreKeysOptions } from '@ayepi/work';
+import { assertDeletePrefix, DEFAULT_LIST_LIMIT, prefixEnd } from '@ayepi/work';
+import { every, migrate, ms, NOW, resolveOptions, started, type PgPool, type PgQueryable, type PostgresOptions, type PostgresReady } from './db';
 
 /** Options for {@link postgresStore}. */
 export interface PostgresStoreOptions extends PostgresOptions {
@@ -26,6 +27,10 @@ export interface PostgresStore extends Store, PostgresReady {
   get(key: string): Promise<string | undefined>;
   set(key: string, value: string, ttl?: number): Promise<void>;
   delete(key: string): Promise<void>;
+  /** A page of the live keys starting with `prefix`, in byte order. */
+  keys(prefix: string, options?: StoreKeysOptions): Promise<string[]>;
+  /** Delete every key starting with `prefix` (not empty), expired ones included; pass a client to join its transaction. */
+  deletePrefix(prefix: string, client?: PgQueryable): Promise<number>;
   setIfNotExists(key: string, value: string, ttl?: number): Promise<boolean>;
   /** Add `by` (a safe integer; anything else rejects with a `TypeError`) and return the new value. */
   increment(key: string, by: number, ttl?: number): Promise<number>;
@@ -35,6 +40,10 @@ export interface PostgresStore extends Store, PostgresReady {
 
 const SWEEP_EVERY = 1000;
 const ValueRow = z.object({ value: z.string() });
+const KeyRow = z.object({ key: z.string() });
+/** The key range of a prefix, in byte order (which the `_key_bytes` index keeps). */
+const RANGE = 'key COLLATE "C" >= $1 AND ($2::text IS NULL OR key COLLATE "C" < $2)';
+const range = (prefix: string): [string, string | null] => [prefix, prefixEnd(prefix) ?? null];
 
 /**
  * Create the `@ayepi/work` {@link Store} on `pool` (table `<prefix>kv`).
@@ -46,12 +55,14 @@ const ValueRow = z.object({ value: z.string() });
  * ```
  */
 export function postgresStore(pool: PgPool, opts: PostgresStoreOptions = {}): PostgresStore {
-  const { prefix, clock } = resolveOptions(opts);
-  const t = `${prefix}kv`;
+  const { prefix, schema, clock, table } = resolveOptions(opts);
+  const t = table('kv');
   const ready = started(() => migrate(pool, prefix, 'store', [[
     `CREATE TABLE IF NOT EXISTS ${t} (key text PRIMARY KEY, value text NOT NULL, expires_at bigint)`,
-    `CREATE INDEX IF NOT EXISTS ${t}_expires ON ${t} (expires_at) WHERE expires_at IS NOT NULL`,
-  ]]));
+    `CREATE INDEX IF NOT EXISTS ${prefix}kv_expires ON ${t} (expires_at) WHERE expires_at IS NOT NULL`,
+  ], [
+    `CREATE INDEX IF NOT EXISTS ${prefix}kv_key_bytes ON ${t} (key COLLATE "C")`,
+  ]], { schema, tables: { [t]: { key: 'text', value: 'text', expires_at: 'bigint' } } }));
   /* a ttl of NULL keeps the key until it is deleted (NOW + NULL is NULL) */
   const expires = `${NOW} + $4::bigint`;
   const live = (alias: string): string => `(${alias}.expires_at IS NULL OR ${alias}.expires_at > ${NOW})`;
@@ -69,6 +80,10 @@ export function postgresStore(pool: PgPool, opts: PostgresStoreOptions = {}): Po
       expires_at = excluded.expires_at
     RETURNING k.value`;
   const purge = `DELETE FROM ${t} WHERE expires_at <= ${NOW}`;
+  const page = `SELECT k.key FROM ${t} AS k WHERE ${RANGE} AND ($3::text IS NULL OR k.key COLLATE "C" > $3)
+    AND (k.expires_at IS NULL OR k.expires_at > coalesce($4::bigint, floor(extract(epoch from statement_timestamp()) * 1000)::bigint))
+    ORDER BY k.key COLLATE "C" LIMIT $5`;
+  const removeRange = `DELETE FROM ${t} WHERE ${RANGE}`;
   const sweep = async (): Promise<number> => Number((await pool.query(purge, [clock()])).rowCount);
   const maybeSweep = every(opts.sweepEvery ?? SWEEP_EVERY, sweep, opts.onError ?? (() => {}));
   /** No ttl (or 0) keeps the key; a fractional ttl rounds up to whole milliseconds. */
@@ -89,6 +104,16 @@ export function postgresStore(pool: PgPool, opts: PostgresStoreOptions = {}): Po
     async delete(key) {
       await ready;
       await pool.query(remove, [key]);
+    },
+    async keys(keyPrefix, o = {}) {
+      await ready;
+      const { rows } = await pool.query(page, [...range(keyPrefix), o.after ?? null, clock(), o.limit ?? DEFAULT_LIST_LIMIT]);
+      return rows.map((r) => KeyRow.parse(r).key);
+    },
+    async deletePrefix(keyPrefix, client = pool) {
+      assertDeletePrefix(keyPrefix);
+      await ready;
+      return Number((await client.query(removeRange, range(keyPrefix))).rowCount);
     },
     async setIfNotExists(key, value, ttl) {
       await ready;

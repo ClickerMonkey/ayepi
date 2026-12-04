@@ -7,8 +7,9 @@
  * same interfaces with no engine changes.
  *
  * A queue may offer more than the required contract: it may order by {@link PushOptions.priority},
- * record {@link PushOptions.tags}, pause leasing by tag ({@link QueueHolds}) and count, list and
- * remove items by tag ({@link QueueQueries}). All of it is optional.
+ * record {@link PushOptions.tags}, pause leasing by tag ({@link QueueHolds}) and count, list,
+ * update and remove items ({@link QueueQueries}). A store may list and delete keys by prefix. All of
+ * it is optional.
  *
  * All durations are **milliseconds**.
  *
@@ -62,6 +63,14 @@ export interface QueueFilter {
   readonly leased?: boolean;
   /** `true`: unleased items whose delay has passed (held tags or not). `false`: the rest. */
   readonly visible?: boolean;
+  /** Items with at least this priority. */
+  readonly minPriority?: number;
+  /** Items with at most this priority. */
+  readonly maxPriority?: number;
+  /** Items whose {@link QueuedItem.visibleAt} is later than this (epoch ms). */
+  readonly visibleAfter?: number;
+  /** Items whose {@link QueuedItem.visibleAt} is earlier than this (epoch ms). */
+  readonly visibleBefore?: number;
 }
 
 /**
@@ -75,11 +84,21 @@ export interface QueueRemoveFilter {
   readonly limit?: number;
 }
 
+/**
+ * The order of a {@link QueueQueries.list} page:
+ * - `'id'`: push order, so the oldest item first.
+ * - `'next'`: higher priority first, then earlier {@link QueuedItem.visibleAt}: what is next in line.
+ * - `'visibleAt'`: earlier {@link QueuedItem.visibleAt} first: what has been waiting longest, or is due soonest.
+ */
+export type QueueOrder = 'id' | 'next' | 'visibleAt';
+
 /** Options for {@link QueueQueries.list}. */
 export interface QueueListOptions extends QueueFilter {
   /** Page size (default 100). */
   readonly limit?: number;
-  /** Continue after the item with this id (the last one of the previous page). */
+  /** The order of the page (default `'id'`). */
+  readonly order?: QueueOrder;
+  /** Continue after the item with this {@link QueuedItem.cursor} (the last one of the previous page, in the same order). */
   readonly after?: string;
   /** Include each item's body (default false). */
   readonly bodies?: boolean;
@@ -97,8 +116,27 @@ export interface QueuedItem {
   readonly leased: boolean;
   /** When it can next be leased (epoch ms): its delay, or the lease deadline while leased. */
   readonly visibleAt: number;
+  /** When it was pushed (epoch ms). */
+  readonly createdAt: number;
+  /** This item's position in the order listed, for {@link QueueListOptions.after}. In id order it is the id. */
+  readonly cursor: string;
   /** Present with {@link QueueListOptions.bodies}. */
   readonly body?: string;
+}
+
+/** An item {@link QueueQueries.remove} deleted. */
+export interface RemovedItem {
+  readonly id: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+}
+
+/** What {@link QueueQueries.update} replaces; what is left out stays. */
+export interface QueueUpdate {
+  readonly body?: string;
+  /** The item's whole tag list. The queue's classifier is not run. */
+  readonly tags?: readonly string[];
+  readonly priority?: number;
 }
 
 /**
@@ -115,20 +153,27 @@ export interface QueueHolds {
   holds(): QueueHold[] | Promise<QueueHold[]>;
 }
 
-/** Observing and removing queued items by tag. */
+/** Observing, editing and removing queued items. */
 export interface QueueQueries {
   /** How many items match. */
   count(filter?: QueueFilter): number | Promise<number>;
   /** Item counts per tag, for the tags starting with `prefix`: `countBy('type:')` → `{ 'type:ingest': 120 }`. */
   countBy(prefix: string): Record<string, number> | Promise<Record<string, number>>;
-  /** A page of matching items in id (push) order. */
+  /** A page of matching items, in {@link QueueListOptions.order}. */
   list(options?: QueueListOptions): QueuedItem[] | Promise<QueuedItem[]>;
   /**
-   * Delete matching unleased items and return their bodies, oldest first. Never waits on, or takes,
+   * Change an item no worker holds, in place: it keeps its id, attempts and delay. `false` when there is no
+   * such item or it is under a live lease. On a queue the work engine drives, the engine rebuilds an item
+   * from its own envelope when it pushes it again (a retry), so a change made here lasts for the queued
+   * delivery; compute tags that must follow an item with `WorkSystemOptions.tags`.
+   */
+  update(id: string, changes: QueueUpdate): boolean | Promise<boolean>;
+  /**
+   * Delete matching unleased items and return them, oldest first. Never waits on, or takes,
    * an item a worker holds. On a queue the work engine drives, use `WorkSystem.cancelQueued`, which
    * also settles each removed item.
    */
-  remove(filter: QueueRemoveFilter): string[] | Promise<string[]>;
+  remove(filter: QueueRemoveFilter): RemovedItem[] | Promise<RemovedItem[]>;
 }
 
 /**
@@ -181,7 +226,8 @@ export interface Queue {
   count?(filter?: QueueFilter): number | Promise<number>;
   countBy?(prefix: string): Record<string, number> | Promise<Record<string, number>>;
   list?(options?: QueueListOptions): QueuedItem[] | Promise<QueuedItem[]>;
-  remove?(filter: QueueRemoveFilter): string[] | Promise<string[]>;
+  update?(id: string, changes: QueueUpdate): boolean | Promise<boolean>;
+  remove?(filter: QueueRemoveFilter): RemovedItem[] | Promise<RemovedItem[]>;
 }
 
 /**
@@ -196,6 +242,12 @@ export interface PubSub {
    * @returns an unsubscribe function that detaches the listener.
    */
   subscribe(listener: (message: string) => void): () => void;
+  /**
+   * On a backend whose subscription takes a moment to start: settles once the current subscribers receive
+   * what other instances publish. `await` it after `subscribe` when the first message matters; a backend
+   * that receives at once leaves it out (awaiting `undefined` is harmless).
+   */
+  readonly listening?: Promise<void>;
 }
 
 /**
@@ -222,6 +274,18 @@ export interface Store {
    * a (non-atomic) get+set, which is only safe on a single-process backend.
    */
   increment?(key: string, by: number, ttl?: number): number | Promise<number>;
+  /** A page of the live keys starting with `prefix`, in key order (optional). */
+  keys?(prefix: string, options?: StoreKeysOptions): string[] | Promise<string[]>;
+  /** Delete every key starting with `prefix` (which must not be empty) and return how many were deleted (optional). */
+  deletePrefix?(prefix: string): number | Promise<number>;
+}
+
+/** Options for {@link Store.keys}. */
+export interface StoreKeysOptions {
+  /** Page size (default 100). */
+  readonly limit?: number;
+  /** Continue after this key (the last one of the previous page). */
+  readonly after?: string;
 }
 
 /** The three ports a backend provides together. */

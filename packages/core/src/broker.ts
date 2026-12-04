@@ -54,6 +54,12 @@ export interface Broker {
   subscribe(listener: (message: string) => void): () => void;
 }
 
+/** Options for {@link localBroker}. */
+export interface LocalBrokerOptions {
+  /** Observe a listener that threw (default: ignored). It never stops the other listeners or fails the publish. */
+  readonly onError?: (err: unknown) => void;
+}
+
 /**
  * In-process {@link Broker} — the default when no broker is supplied.
  *
@@ -69,11 +75,17 @@ export interface Broker {
  * a.emit('systemNotice', { msg: 'hi' }) // delivered to b's subscribers too
  * ```
  */
-export function localBroker(): Broker {
+export function localBroker(opts: LocalBrokerOptions = {}): Broker {
   const listeners = new Set<(m: string) => void>();
   return {
     publish(m) {
-      for (const l of listeners) {l(m);}
+      for (const l of listeners) {
+        try {
+          l(m);
+        } catch (err) {
+          opts.onError?.(err);
+        }
+      }
     },
     subscribe(l) {
       listeners.add(l);

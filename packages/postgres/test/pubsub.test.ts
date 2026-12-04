@@ -100,7 +100,7 @@ describe('postgresPubSub', () => {
     expect(before.every((c) => c.released)).toBe(true);
     await a.publish('while-down'); // nobody listens: b's poll picks it up
     await until(() => heardB.length === 1);
-    await until(() => pool.clients.filter((c) => !c.released).length === 2); // both reconnected
+    await until(() => pool.clients.filter((c) => !c.released).length === 1); // reconnected, still one for both
     await a.publish('after');
     await until(() => heardB.length === 2);
     await wait(40);
@@ -114,7 +114,7 @@ describe('postgresPubSub', () => {
     const { a, b, heardB } = await pair();
     await wait(50);
     for (const c of pool.clients.filter((x) => !x.released)) {c.emitter.emit('end');}
-    await until(() => pool.clients.filter((c) => !c.released).length === 2);
+    await until(() => pool.clients.filter((c) => !c.released).length === 1);
     await a.publish('x');
     await until(() => heardB.length === 1);
     a.close();

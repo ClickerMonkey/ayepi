@@ -4,7 +4,7 @@
  * Every store in this package takes a {@link SqliteDatabase}: the small synchronous surface of a SQLite connection
  * it needs. A `better-sqlite3` `Database` satisfies it as is, so the application opens the file once (with its own
  * pragmas) and every ayepi port shares it. Tables are created on construction (`CREATE … IF NOT EXISTS`) under a
- * validated name prefix.
+ * validated name prefix, and a table already there must have the columns the store uses.
  *
  * @module
  */
@@ -63,6 +63,43 @@ export function atomic<T>(db: SqliteDatabase, fn: () => T): T {
     db.exec(nested ? 'ROLLBACK TO ayepi_atomic; RELEASE ayepi_atomic' : 'ROLLBACK');
     throw err;
   }
+}
+
+/** A table's columns and their declared types. */
+export type TableColumns = Readonly<Record<string, string>>;
+
+/** A table under the prefix does not have the shape the store uses. */
+export class SqliteTableError extends Error {
+  override readonly name = 'SqliteTableError';
+}
+
+const ColumnRow = z.object({ name: z.string(), type: z.string(), required: z.number() });
+
+/**
+ * Create a store's tables atomically: run `create` (its `CREATE TABLE IF NOT EXISTS` statements), then check that
+ * each of `tables` has the expected columns, throwing a {@link SqliteTableError} (and leaving the database as it
+ * was) when one something else created does not.
+ */
+export function createTables(db: SqliteDatabase, create: () => void, tables: Readonly<Record<string, TableColumns>>): void {
+  atomic(db, () => {
+    create();
+    /* `required`: an insert must give it a value (a primary key column fills itself or is always written) */
+    const columns = db.prepare('SELECT name, upper(type) AS type, ("notnull" = 1 AND dflt_value IS NULL AND pk = 0) AS required FROM pragma_table_info(?)');
+    const wrong = Object.entries(tables).flatMap(([table, expected]) => {
+      const found = columns.all(table).map((r) => ColumnRow.parse(r));
+      const have = new Map(found.map((c) => [c.name, c]));
+      const problems = Object.entries(expected).flatMap(([column, type]) => {
+        const c = have.get(column);
+        if (!c) {return [`column "${column}" is missing`];}
+        return c.type === type ? [] : [`column "${column}" is ${c.type || 'untyped'}, expected ${type}`];
+      });
+      problems.push(...found.filter((c) => c.required && !(c.name in expected)).map((c) => `column "${c.name}" is NOT NULL without a default and is never written`));
+      return problems.length ? [`table ${table}: ${problems.join('; ')}`] : [];
+    });
+    if (wrong.length) {
+      throw new SqliteTableError(`@ayepi/sqlite found tables it cannot use (${wrong.join(' | ')}). Something else created them under this prefix: choose another prefix, or alter or drop them.`);
+    }
+  });
 }
 
 /** Calls a function once every `every` calls (amortized cleanup). */

@@ -14,7 +14,7 @@
 
 import { z } from 'zod';
 import { applyHit, bucketExpiry, counterExpiry, type RateBucket, type RateCells, type RateCounter, type RateLimitStore } from '@ayepi/rate';
-import { atomic, every, resolveOptions, type SqliteDatabase, type SqliteOptions } from './db';
+import { atomic, createTables, every, resolveOptions, type SqliteDatabase, type SqliteOptions } from './db';
 
 export type { SqliteDatabase, SqliteOptions } from './db';
 
@@ -50,8 +50,11 @@ export function sqliteRateStore(db: SqliteDatabase, opts: SqliteRateStoreOptions
   const idle = opts.idle ?? IDLE;
   const ct = `${prefix}rate_counter`;
   const bt = `${prefix}rate_bucket`;
-  db.exec(`CREATE TABLE IF NOT EXISTS ${ct} (key TEXT PRIMARY KEY, count REAL NOT NULL, reset INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS ${bt} (key TEXT PRIMARY KEY, tokens REAL NOT NULL, ts INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;`);
+  createTables(db, () => void db.exec(`CREATE TABLE IF NOT EXISTS ${ct} (key TEXT PRIMARY KEY, count REAL NOT NULL, reset INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ${bt} (key TEXT PRIMARY KEY, tokens REAL NOT NULL, ts INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;`), {
+    [ct]: { key: 'TEXT', count: 'REAL', reset: 'INTEGER', expires_at: 'INTEGER' },
+    [bt]: { key: 'TEXT', tokens: 'REAL', ts: 'INTEGER', expires_at: 'INTEGER' },
+  });
   const readCounter = db.prepare(`SELECT count, reset FROM ${ct} WHERE key = ?`);
   const writeCounter = db.prepare(`INSERT INTO ${ct} (key, count, reset, expires_at) VALUES (?, ?, ?, ?)
     ON CONFLICT (key) DO UPDATE SET count = excluded.count, reset = excluded.reset, expires_at = excluded.expires_at`);

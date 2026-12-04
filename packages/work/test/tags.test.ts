@@ -94,15 +94,15 @@ describe('memoryQueue tags, holds and queries', () => {
     expect(q.countBy('type:')).toEqual({ 'type:x': 2, 'type:y': 1 });
     const page = q.list({ limit: 2 });
     expect(page).toEqual([
-      { id: '1', tags: ['type:x', 'run:1'], priority: 2, attempt: 1, leased: true, visibleAt: 1100 },
-      { id: '2', tags: ['type:y', 'run:1'], priority: 0, attempt: 0, leased: false, visibleAt: 1000 },
+      { id: '1', tags: ['type:x', 'run:1'], priority: 2, attempt: 1, leased: true, visibleAt: 1100, createdAt: 1000, cursor: '1' },
+      { id: '2', tags: ['type:y', 'run:1'], priority: 0, attempt: 0, leased: false, visibleAt: 1000, createdAt: 1000, cursor: '2' },
     ]);
     expect(q.list({ after: page[1]!.id, bodies: true }).map((i) => i.body)).toEqual(['c', 'd']);
-    expect(q.remove({ tags: ['run:1'] })).toEqual(['b']); // the leased one stays
+    expect(q.remove({ tags: ['run:1'] })).toEqual([{ id: '2', body: 'b', tags: ['type:y', 'run:1'] }]); // the leased one stays
     expect(q.remove({ tags: ['run:1'] })).toEqual([]);
     c.advance(100); // the lease lapses: removable, and its spent delivery is counted
     expect(q.list({ tags: ['run:1'] })[0]).toMatchObject({ attempt: 1, leased: false, visibleAt: 1100 });
-    expect(q.remove({ anyTag: ['type:x'], limit: 1 })).toEqual(['a']);
+    expect(q.remove({ anyTag: ['type:x'], limit: 1 }).map((i) => i.body)).toEqual(['a']);
     q.ack(leased!); // the stale holder changes nothing
     expect(q.count()).toBe(2);
   });

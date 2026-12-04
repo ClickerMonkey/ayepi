@@ -10,13 +10,16 @@
  * are gated on the lease token, so a worker whose lease lapsed cannot touch an item another worker now holds. Pushes
  * with the same `dedupeKey` collapse while the first is in the queue (a unique index).
  *
+ * `push`, `hold`, `release`, `update` and `remove` take an optional client, so they can join a transaction of the
+ * application's own (`transaction(pool, c => …)`): they take effect when it commits.
+ *
  * @module
  */
 
 import { z } from 'zod';
-import type { PulledWork, PushOptions, Queue, QueueClassifier, QueueFilter, QueueHold, QueuedItem, QueueHolds, QueueListOptions, QueueQueries, QueueRemoveFilter } from '@ayepi/work';
-import { assertRemoveFilter, DEFAULT_LIST_LIMIT, mergeTags, queuePriority } from '@ayepi/work';
-import { Int8, migrate, ms, NOW, resolveOptions, started, type PgPool, type PostgresOptions, type PostgresReady } from './db';
+import type { PulledWork, PushOptions, Queue, QueueClassifier, QueueFilter, QueueHold, QueuedItem, QueueHolds, QueueListOptions, QueueOrder, QueueQueries, QueueRemoveFilter, QueueUpdate, RemovedItem } from '@ayepi/work';
+import { assertRemoveFilter, DEFAULT_LIST_LIMIT, listCursor, mergeTags, parseListCursor, queuePriority } from '@ayepi/work';
+import { Int8, migrate, ms, NOW, resolveOptions, started, type PgPool, type PgQueryable, type PostgresOptions, type PostgresReady } from './db';
 
 /** Options for {@link postgresQueue}. */
 export interface PostgresQueueOptions extends PostgresOptions {
@@ -30,15 +33,25 @@ export interface PostgresQueueOptions extends PostgresOptions {
 
 /** A dead-lettered body. */
 export interface PostgresDeadLetter {
+  /** The dead letter's id; ids ascend in the order buried. */
+  readonly id: string;
   readonly body: string;
   readonly error: string;
   /** When it was dead-lettered (epoch ms). */
   readonly at: number;
 }
 
+/** A page of dead letters. */
+export interface PostgresDeadPage {
+  /** Page size (default 100). */
+  readonly limit?: number;
+  /** Continue after the dead letter with this id (the last one of the previous page). */
+  readonly after?: string;
+}
+
 /** A {@link Queue} with holds and queries by tag, plus its depth, its dead letters and the migration it waits for. */
 export interface PostgresQueue extends Queue, QueueHolds, QueueQueries, PostgresReady {
-  push(body: string, opts?: PushOptions): Promise<void>;
+  push(body: string, opts?: PushOptions, client?: PgQueryable): Promise<void>;
   pop(max: number, visibility: number): Promise<PulledWork[]>;
   heartbeat(pulled: PulledWork, visibility: number): Promise<void>;
   ack(pulled: PulledWork): Promise<void>;
@@ -46,15 +59,18 @@ export interface PostgresQueue extends Queue, QueueHolds, QueueQueries, Postgres
   deadLetter(body: string, error: string): Promise<void>;
   /** Items in the queue, leased or not. */
   size(): Promise<number>;
-  /** Dead-lettered bodies, oldest first (up to `limit`, default 100). */
-  dead(limit?: number): Promise<PostgresDeadLetter[]>;
-  hold(tag: string, info?: unknown): Promise<void>;
-  release(tag: string): Promise<void>;
+  /** Dead-lettered bodies, oldest first: a page, or just up to a number of them. */
+  dead(page?: number | PostgresDeadPage): Promise<PostgresDeadLetter[]>;
+  /** How many bodies are dead-lettered. */
+  deadCount(): Promise<number>;
+  hold(tag: string, info?: unknown, client?: PgQueryable): Promise<void>;
+  release(tag: string, client?: PgQueryable): Promise<void>;
   holds(): Promise<QueueHold[]>;
   count(filter?: QueueFilter): Promise<number>;
   countBy(prefix: string): Promise<Record<string, number>>;
   list(options?: QueueListOptions): Promise<QueuedItem[]>;
-  remove(filter: QueueRemoveFilter): Promise<string[]>;
+  update(id: string, changes: QueueUpdate, client?: PgQueryable): Promise<boolean>;
+  remove(filter: QueueRemoveFilter, client?: PgQueryable): Promise<RemovedItem[]>;
   /**
    * Run `classify` on up to `batch` (default 500) items that have no tags recorded (pushed without a classifier or
    * tags) and store the result. Resolves to how many it classified: call until 0. Without `classify`, 0.
@@ -66,7 +82,7 @@ export interface PostgresQueue extends Queue, QueueHolds, QueueQueries, Postgres
 const Lease = z.object({ id: z.string(), token: z.string() });
 const LeasedRow = z.object({ id: Int8, body: z.string(), attempt: z.number(), priority: z.number() });
 const CountRow = z.object({ n: z.number() });
-const DeadRow = z.object({ body: z.string(), error: z.string(), at: Int8 });
+const DeadRow = z.object({ id: Int8, body: z.string(), error: z.string(), at: Int8 });
 const DEAD_LIMIT = 100;
 const RECLASSIFY_BATCH = 500;
 const HoldRow = z.object({ tag: z.string(), info: z.string().nullable(), at: Int8 });
@@ -78,12 +94,26 @@ const ItemRow = z.object({
   attempt: z.number(),
   leased: z.boolean(),
   visible_at: Int8,
+  created_at: Int8,
   body: z.string().optional(),
 });
-const RemovedRow = z.object({ id: Int8, body: z.string() });
+const RemovedRow = z.object({ id: Int8, body: z.string(), tags: z.array(z.string()) }); // removal names a tag
 const BodyRow = z.object({ id: Int8, body: z.string() });
-/** A page cursor: an id this queue handed out. */
-const Cursor = z.string().regex(/^\d+$/, 'a list cursor is an item id');
+/** A dead-letter page cursor: an id this queue handed out. */
+const Cursor = z.string().regex(/^\d+$/, 'a dead-letter cursor is its id');
+/** An id this queue may have handed out. */
+const ItemId = z.string().regex(/^\d{1,18}$/);
+const ORDER_BY: Readonly<Record<QueueOrder, string>> = { id: 'id', next: 'priority DESC, visible_at, id', visibleAt: 'visible_at, id' };
+
+/** The condition for the rows after a cursor in `order`. */
+function following(order: QueueOrder, cursor: string, bind: (value: unknown) => string): string {
+  const p = parseListCursor(order, cursor);
+  if (order === 'id') {return `id > ${bind(p.id)}::bigint`;}
+  const waiting = `(visible_at, id) > (${bind(p.visibleAt)}::bigint, ${bind(p.id)}::bigint)`;
+  if (order === 'visibleAt') {return waiting;}
+  const priority = `${bind(p.priority)}::double precision`;
+  return `(priority < ${priority} OR (priority = ${priority} AND ${waiting}))`;
+}
 
 /** The statement's `$1`-clock test for a live lease. */
 const LIVE = `(lease_token IS NOT NULL AND visible_at > ${NOW})`;
@@ -99,6 +129,10 @@ function where(f: QueueFilter, name: string, bind: (value: unknown) => string): 
   const parts = [`name = ${bind(name)}`, `${NOW} IS NOT NULL`];
   if (f.tags?.length) {parts.push(`tags @> ${bind(f.tags)}::text[]`);}
   if (f.anyTag) {parts.push(`tags && ${bind(f.anyTag)}::text[]`);}
+  if (f.minPriority !== undefined) {parts.push(`priority >= ${bind(f.minPriority)}::double precision`);}
+  if (f.maxPriority !== undefined) {parts.push(`priority <= ${bind(f.maxPriority)}::double precision`);}
+  if (f.visibleAfter !== undefined) {parts.push(`visible_at > ${bind(Math.floor(f.visibleAfter))}::bigint`);}
+  if (f.visibleBefore !== undefined) {parts.push(`visible_at < ${bind(Math.ceil(f.visibleBefore))}::bigint`);}
   if (f.leased !== undefined) {parts.push(f.leased ? LIVE : `NOT ${LIVE}`);}
   if (f.visible !== undefined) {
     const visible = `(visible_at <= ${NOW})`; // a live lease's deadline is ahead, so it is never visible
@@ -117,30 +151,39 @@ function where(f: QueueFilter, name: string, bind: (value: unknown) => string): 
  * ```
  */
 export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): PostgresQueue {
-  const { prefix, clock } = resolveOptions(opts);
+  const { prefix, schema, clock, table } = resolveOptions(opts);
   const name = opts.name ?? 'default';
-  const t = `${prefix}queue`;
-  const dt = `${prefix}queue_dead`;
-  const ht = `${prefix}queue_hold`;
+  const t = table('queue');
+  const dt = table('queue_dead');
+  const ht = table('queue_hold');
+  /* an index takes its table's schema, so its name is unqualified where it is created */
+  const ix = (suffix: string): string => `${prefix}queue${suffix}`;
   const prioritized = opts.priority !== false;
   const classify = opts.classify;
   const ready = started(() => migrate(pool, prefix, 'queue', [[
     `CREATE TABLE IF NOT EXISTS ${t} (id bigserial PRIMARY KEY, name text NOT NULL, body text NOT NULL,
       visible_at bigint NOT NULL, lease_token text, attempt integer NOT NULL DEFAULT 0, dedupe_key text, created_at bigint NOT NULL)`,
-    `CREATE INDEX IF NOT EXISTS ${t}_leased ON ${t} (name, visible_at, id) WHERE lease_token IS NOT NULL`,
-    `CREATE INDEX IF NOT EXISTS ${t}_ready ON ${t} (name, visible_at, id) WHERE lease_token IS NULL`,
-    `CREATE UNIQUE INDEX IF NOT EXISTS ${t}_dedupe ON ${t} (name, dedupe_key) WHERE dedupe_key IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS ${ix('_leased')} ON ${t} (name, visible_at, id) WHERE lease_token IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS ${ix('_ready')} ON ${t} (name, visible_at, id) WHERE lease_token IS NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS ${ix('_dedupe')} ON ${t} (name, dedupe_key) WHERE dedupe_key IS NOT NULL`,
     `CREATE TABLE IF NOT EXISTS ${dt} (id bigserial PRIMARY KEY, name text NOT NULL, body text NOT NULL, error text NOT NULL, at bigint NOT NULL)`,
-    `CREATE INDEX IF NOT EXISTS ${dt}_name ON ${dt} (name, id)`,
+    `CREATE INDEX IF NOT EXISTS ${ix('_dead_name')} ON ${dt} (name, id)`,
   ], [
     `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS priority double precision NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS tags text[]`,
-    `DROP INDEX IF EXISTS ${t}_leased`,
-    `DROP INDEX IF EXISTS ${t}_ready`,
-    `CREATE INDEX IF NOT EXISTS ${t}_leased_p ON ${t} (name, priority DESC, visible_at, id) WHERE lease_token IS NOT NULL`,
-    `CREATE INDEX IF NOT EXISTS ${t}_ready_p ON ${t} (name, priority DESC, visible_at, id) WHERE lease_token IS NULL`,
-    `CREATE INDEX IF NOT EXISTS ${t}_tags ON ${t} USING gin (tags)`,
+    `DROP INDEX IF EXISTS ${table('queue_leased')}`,
+    `DROP INDEX IF EXISTS ${table('queue_ready')}`,
+    `CREATE INDEX IF NOT EXISTS ${ix('_leased_p')} ON ${t} (name, priority DESC, visible_at, id) WHERE lease_token IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS ${ix('_ready_p')} ON ${t} (name, priority DESC, visible_at, id) WHERE lease_token IS NULL`,
+    `CREATE INDEX IF NOT EXISTS ${ix('_tags')} ON ${t} USING gin (tags)`,
     `CREATE TABLE IF NOT EXISTS ${ht} (name text NOT NULL, tag text NOT NULL, info text, created_at bigint NOT NULL, PRIMARY KEY (name, tag))`,
-  ]]));
+  ]], {
+    schema,
+    tables: {
+      [t]: { id: 'bigint', name: 'text', body: 'text', visible_at: 'bigint', lease_token: 'text', attempt: 'integer', dedupe_key: 'text', created_at: 'bigint', priority: 'double precision', tags: 'text[]' },
+      [dt]: { id: 'bigint', name: 'text', body: 'text', error: 'text', at: 'bigint' },
+      [ht]: { name: 'text', tag: 'text', info: 'text', created_at: 'bigint' },
+    },
+  }));
   /* `tags` is NULL for an item nothing classified: no tags given and no classifier (see `reclassify`) */
   const insert = `INSERT INTO ${t} (name, body, visible_at, dedupe_key, created_at, priority, tags)
     VALUES ($2, $3, ${NOW} + $4::bigint, $5, ${NOW}, $6::double precision, $7::text[])
@@ -172,7 +215,10 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
     WHERE q.name = $1 AND starts_with(u.tag, $2) GROUP BY u.tag`;
   const unclassified = `SELECT id, body FROM ${t} WHERE name = $1 AND tags IS NULL ORDER BY id LIMIT $2`;
   const classified = `UPDATE ${t} SET tags = $2::text[] WHERE id = $1 AND tags IS NULL`;
-  const graveyard = `SELECT body, error, at FROM ${dt} WHERE name = $1 ORDER BY id LIMIT $2`;
+  const graveyard = `SELECT id, body, error, at FROM ${dt} WHERE name = $1 AND id > $2::bigint ORDER BY id LIMIT $3`;
+  const graves = `SELECT count(*)::integer AS n FROM ${dt} WHERE name = $1`;
+  const change = `UPDATE ${t} SET body = coalesce($4::text, body), tags = coalesce($5::text[], tags), priority = coalesce($6::double precision, priority)
+    WHERE name = $2 AND id = $3::bigint AND NOT ${LIVE}`;
   /** The lease of a handle this queue issued, or `null` for anything else. */
   const leaseOf = (pulled: PulledWork): z.infer<typeof Lease> | null => {
     const parsed = Lease.safeParse(pulled.handle);
@@ -181,11 +227,11 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
 
   return {
     ready,
-    async push(body, o) {
+    async push(body, o, client = pool) {
       const tags = classify || o?.tags?.length ? mergeTags(o?.tags, classify?.(body)) : null;
       const priority = prioritized ? queuePriority(o?.priority) : 0;
       await ready;
-      await pool.query(insert, [clock(), name, body, ms(o?.delay ?? 0), o?.dedupeKey || null, priority, tags]);
+      await client.query(insert, [clock(), name, body, ms(o?.delay ?? 0), o?.dedupeKey || null, priority, tags]);
     },
     async pop(max, visibility) {
       await ready;
@@ -223,13 +269,13 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
       await ready;
       return CountRow.parse((await pool.query(depth, [name])).rows[0]).n;
     },
-    async hold(tag, info) {
+    async hold(tag, info, client = pool) {
       await ready;
-      await pool.query(holdTag, [clock(), name, tag, info === undefined ? null : JSON.stringify(info)]);
+      await client.query(holdTag, [clock(), name, tag, info === undefined ? null : JSON.stringify(info)]);
     },
-    async release(tag) {
+    async release(tag, client = pool) {
       await ready;
-      await pool.query(releaseTag, [name, tag]);
+      await client.query(releaseTag, [name, tag]);
     },
     async holds() {
       await ready;
@@ -251,12 +297,12 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
       return Object.fromEntries(rows.map((r) => [r.tag, r.n]));
     },
     async list(o = {}) {
-      const after = o.after === undefined ? undefined : Cursor.parse(o.after);
+      const order = o.order ?? 'id';
       await ready;
       const p = params(clock());
-      const conditions = where(o, name, p.bind) + (after === undefined ? '' : ` AND id > ${p.bind(after)}::bigint`);
-      const sql = `SELECT id, tags, priority, attempt, ${LIVE} AS leased, visible_at${o.bodies ? ', body' : ''}
-        FROM ${t} WHERE ${conditions} ORDER BY id LIMIT ${p.bind(o.limit ?? DEFAULT_LIST_LIMIT)}`;
+      const conditions = where(o, name, p.bind) + (o.after === undefined ? '' : ` AND ${following(order, o.after, p.bind)}`);
+      const sql = `SELECT id, tags, priority, attempt, ${LIVE} AS leased, visible_at, created_at${o.bodies ? ', body' : ''}
+        FROM ${t} WHERE ${conditions} ORDER BY ${ORDER_BY[order]} LIMIT ${p.bind(o.limit ?? DEFAULT_LIST_LIMIT)}`;
       return (await pool.query(sql, p.values)).rows.map((r) => {
         const i = ItemRow.parse(r);
         return {
@@ -266,11 +312,20 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
           attempt: i.attempt,
           leased: i.leased,
           visibleAt: i.visible_at,
+          createdAt: i.created_at,
+          cursor: listCursor(order, { id: i.id, priority: i.priority, visibleAt: i.visible_at }),
           ...(i.body === undefined ? {} : { body: i.body }),
         };
       });
     },
-    async remove(filter) {
+    async update(id, changes, client = pool) {
+      if (!ItemId.safeParse(id).success) {return false;}
+      const tags = changes.tags === undefined ? null : mergeTags(changes.tags);
+      const priority = changes.priority === undefined || !prioritized ? null : queuePriority(changes.priority);
+      await ready;
+      return (await client.query(change, [clock(), name, id, changes.body ?? null, tags, priority])).rowCount === 1;
+    },
+    async remove(filter, client = pool) {
       assertRemoveFilter(filter);
       await ready;
       const p = params(clock());
@@ -278,9 +333,9 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
       /* rows a worker (or another remover) has locked are skipped, so removal never waits */
       const sql = `WITH gone AS MATERIALIZED (
           SELECT id FROM ${t} WHERE ${conditions} ORDER BY id LIMIT ${p.bind(filter.limit ?? null)}::bigint FOR UPDATE SKIP LOCKED)
-        DELETE FROM ${t} WHERE id = ANY(ARRAY(SELECT id FROM gone)) RETURNING id, body`;
-      const rows = (await pool.query(sql, p.values)).rows.map((r) => RemovedRow.parse(r));
-      return rows.sort((a, b) => a.id - b.id).map((r) => r.body);
+        DELETE FROM ${t} WHERE id = ANY(ARRAY(SELECT id FROM gone)) RETURNING id, body, tags`;
+      const rows = (await client.query(sql, p.values)).rows.map((r) => RemovedRow.parse(r));
+      return rows.sort((x, y) => x.id - y.id).map((r) => ({ id: String(r.id), body: r.body, tags: r.tags }));
     },
     async reclassify(batch = RECLASSIFY_BATCH) {
       if (!classify) {return 0;}
@@ -289,9 +344,18 @@ export function postgresQueue(pool: PgPool, opts: PostgresQueueOptions = {}): Po
       for (const r of rows) {await pool.query(classified, [r.id, mergeTags(classify(r.body))]);}
       return rows.length;
     },
-    async dead(limit = DEAD_LIMIT) {
+    async dead(page = {}) {
+      const { limit = DEAD_LIMIT, after = '0' } = typeof page === 'number' ? { limit: page } : page;
+      Cursor.parse(after);
       await ready;
-      return (await pool.query(graveyard, [name, limit])).rows.map((r) => DeadRow.parse(r));
+      return (await pool.query(graveyard, [name, after, limit])).rows.map((r) => {
+        const d = DeadRow.parse(r);
+        return { ...d, id: String(d.id) };
+      });
+    },
+    async deadCount() {
+      await ready;
+      return CountRow.parse((await pool.query(graves, [name])).rows[0]).n;
     },
   };
 }

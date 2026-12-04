@@ -617,6 +617,31 @@ export interface WorkSystemOptions {
   readonly random?: () => number;
 }
 
+/** One item {@link WorkSystem.cancelQueued} cancelled. */
+export interface CancelledWork {
+  /** The work item's id. */
+  readonly id: string;
+  readonly type: string;
+  readonly groupId: string;
+  /** The item's input, decoded; `undefined` when this system cannot decode it. */
+  readonly input: unknown;
+  /** The tags the queued item carried, the queue's own included. */
+  readonly tags: readonly string[];
+  /** The queued message exactly as removed. */
+  readonly body: string;
+}
+
+/** Options for {@link WorkSystem.cancelQueued}. */
+export interface CancelQueuedOptions {
+  /** Why, as {@link WorkSystem.cancel}'s reason. */
+  readonly reason?: string;
+  /**
+   * Called after each batch with the items it cancelled, to release whatever the host holds for them. Awaited;
+   * a throw rejects `cancelQueued` (those items stay cancelled).
+   */
+  readonly onRemoved?: (items: readonly CancelledWork[]) => void | Promise<void>;
+}
+
 /** The work system returned by `createWork`. */
 export interface WorkSystem<Defs extends readonly AnyWorkBuilder[]> {
   /** Enqueue a built instance; await the handle for the **group** result, `.result()` for its own. */
@@ -639,8 +664,9 @@ export interface WorkSystem<Defs extends readonly AnyWorkBuilder[]> {
    * Cancel every **queued** item matching the tag filter: each is removed from its queue and ends `'cancelled'` (its
    * `.result()` rejects and its group settles), exactly as {@link cancel} does for one. Items a worker holds are left
    * to run — cancel those by id. Resolves to the number cancelled; rejects when no queue supports removal.
+   * Pass a reason, or {@link CancelQueuedOptions} to also learn which items were cancelled.
    */
-  cancelQueued(filter: Omit<QueueRemoveFilter, 'limit'>, reason?: string): Promise<number>;
+  cancelQueued(filter: Omit<QueueRemoveFilter, 'limit'>, options?: string | CancelQueuedOptions): Promise<number>;
   /**
    * Cancel a work item, anywhere in the fleet. A queued (or retry-waiting, or delayed) item ends `'cancelled'` at
    * once and never runs; a running item's {@link WorkContext.signal} aborts and, when its handler returns or throws,

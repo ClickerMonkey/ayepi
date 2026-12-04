@@ -74,7 +74,9 @@ Options every store takes (`SqliteOptions`):
 | `now` | `Date.now` | Clock, for tests (`sqliteRateStore` uses the `now` each hit passes instead). |
 
 Tables and indexes are created on construction (`CREATE … IF NOT EXISTS`, and any column a queue table lacks is
-added), so constructing a store is the migration.
+added), so constructing a store is the migration. A table already there with a missing column, a column of another
+declared type, or an extra `NOT NULL` column without a default makes the constructor throw a `SqliteTableError`
+naming the differences, leaving the database as it was.
 
 `atomic(db, fn)` runs `fn` in `BEGIN IMMEDIATE … COMMIT` (or a savepoint when `db.inTransaction`), and
 rolls back if it throws. `sqliteRateStore` uses it for each hit.
@@ -93,7 +95,8 @@ interface SqliteQueueOptions extends SqliteOptions {
 interface SqliteQueue extends Queue, QueueHolds, QueueQueries {   // every operation is synchronous
   reclassify(batch?: number): number    // classify items with no tags recorded (default 500)
   size(): number                        // items in this queue, leased or not
-  dead(limit?: number): SqliteDeadLetter[]   // { body, error, at }, oldest first (default 100)
+  dead(page?: number | { limit?: number; after?: string }): SqliteDeadLetter[]  // { id, body, error, at }, oldest first (default 100)
+  deadCount(): number
 }
 ```
 
@@ -110,6 +113,8 @@ interface SqliteQueue extends Queue, QueueHolds, QueueQueries {   // every opera
 - Priority, tags, holds and queries follow
   [the work port](./ayepi-work-ports.md#priority-tags-holds-and-queries). Tags are a JSON column matched by scanning
   the queue's rows, which suits the sizes a single SQLite file serves.
+- Every operation is a statement on your connection, so wrapping `hold`, `remove`, `update` or `push` in
+  `db.transaction(…)` (or `atomic(db, …)`) commits them together with your own writes.
 
 ## `sqliteStore`
 
@@ -122,6 +127,8 @@ interface SqliteStoreOptions extends SqliteOptions {
 ```
 
 - `get` never returns an expired key; `set(key, value, ttl?)` overwrites.
+- `keys(prefix, { limit?, after? })` pages the live keys under a prefix in byte order; `deletePrefix(prefix)`
+  deletes them all (expired ones too, never an empty prefix). Both read a primary-key range.
 - `setIfNotExists(key, value, ttl?)` is one statement: it inserts, or takes over an **expired** key, so
   exactly one caller wins across every process.
 - `increment(key, by, ttl?)` is one statement on an integer value: an expired key counts from 0, and a
@@ -135,6 +142,7 @@ function sqlitePubSub(db: SqliteDatabase, opts?: SqlitePubSubOptions): SqlitePub
 interface SqlitePubSubOptions extends SqliteOptions {
   readonly poll?: number | false   // read other processes' messages every N ms (default 100); false = one process only
   readonly retention?: number      // keep messages this long for slow pollers (ms, default 60 000)
+  readonly onError?: (err: unknown) => void  // a listener that threw, or a failed poll
 }
 
 interface SqlitePubSub extends PubSub { close(): void }   // stop polling, drop subscribers
@@ -143,14 +151,14 @@ interface SqlitePubSub extends PubSub { close(): void }   // stop polling, drop 
 A publish reaches this process's subscribers at once and is written to the table; other processes poll for
 rows newer than they have seen (skipping their own). Polling runs only while someone is subscribed, and a
 subscriber hears only messages published while someone listened. With `poll: false` messages never touch
-the database. Pub/sub is best-effort for `@ayepi/work` (waiters also poll the store), so the default poll
+the database. A listener that throws never stops the others or fails `publish`. Pub/sub is best-effort for `@ayepi/work` (waiters also poll the store), so the default poll
 interval only bounds how fast a cross-process wake-up or cancel arrives.
 
 ## `sqliteBackend`
 
 ```ts
 function sqliteBackend(db: SqliteDatabase, opts?: SqliteBackendOptions): SqliteBackend
-// opts: { prefix?, now?, queue?: { name? }, store?: { sweepEvery? }, pubsub?: { poll?, retention? } }
+// opts: { prefix?, now?, queue?: { name?, priority?, classify? }, store?: { sweepEvery? }, pubsub?: { poll?, retention?, onError? } }
 // → { queue: SqliteQueue; store: SqliteStore; pubsub: SqlitePubSub }
 
 const backend = sqliteBackend(db)

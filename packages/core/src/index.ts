@@ -112,6 +112,7 @@ export { ApiError, reject } from './errors';
 /* --- broker --- */
 export type { Broker } from './broker';
 export { localBroker } from './broker';
+export type { LocalBrokerOptions } from './broker';
 
 /* --- server --- */
 export type { Implementor, ServerOptions, Server, WsConn, CorsOptions, LocalClient, LocalCallOptions, MountHandle } from './server';

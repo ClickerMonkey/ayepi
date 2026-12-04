@@ -306,7 +306,7 @@ interface WorkSystem<Defs extends readonly AnyWorkBuilder[]> {
   enqueue<K extends RegistryNames<Defs>>(name: K, input: InputForName<Defs, K>, options?: WorkInstanceOptions): WorkHandle<SelfForName<Defs, K>, GroupForName<Defs, K>>
   schedule(config: ScheduleConfig): () => void  // returns a cancel fn; see deps-schedule doc
   cancel(id: string, reason?: string): Promise<boolean>  // cancel an item fleet-wide; see "Cancellation"
-  cancelQueued(filter: { tags?, anyTag? }, reason?): Promise<number>  // cancel queued items by tag
+  cancelQueued(filter: { tags?, anyTag? }, reason? | { reason?, onRemoved? }): Promise<number>  // cancel queued items by tag
   hold(tag: string, info?: unknown): Promise<void>       // pause queued work carrying tag
   release(tag: string): Promise<void>                    // release it and wake idle workers
   holds(): Promise<QueueHold[]>                          // held tags across the system's queues
@@ -840,6 +840,22 @@ await w.backend.queue.countBy?.('type:')                  // { 'type:ingest': 12
   `.result()`, group settled). Items a worker holds are left to run: `cancel` them by id. If ending an item fails,
   it is put back flagged as cancelled and the call rejects. A process that dies between removing a batch and
   ending it leaves those items' groups open until their keys expire.
+
+To release what the application holds for each cancelled item (locks, reservations), pass `onRemoved`: it is
+called after each batch with the items that were cancelled, and awaited.
+
+```ts
+await w.cancelQueued({ tags: ['job:42'] }, {
+  reason: 'job deleted',
+  onRemoved: async (items) => {   // { id, type, groupId, input, tags, body }
+    await releaseReservations(items.map((i) => i.id))
+  },
+})
+```
+
+`input` is decoded as the handler would receive it (`undefined` for a type this system does not know). Superseded
+duplicates and items that had already finished are removed without being reported. If `onRemoved` throws,
+`cancelQueued` rejects and the reported items stay cancelled.
 
 ## Lifecycle events & affinity
 

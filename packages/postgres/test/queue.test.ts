@@ -146,7 +146,7 @@ describe('postgresQueue', () => {
     await q.deadLetter('b1', 'e1');
     c.advance(1);
     await q.deadLetter('b2', 'e2');
-    expect(await q.dead()).toEqual([{ body: 'b1', error: 'e1', at: 1_000_000 }, { body: 'b2', error: 'e2', at: 1_000_001 }]);
+    expect(await q.dead()).toMatchObject([{ body: 'b1', error: 'e1', at: 1_000_000 }, { body: 'b2', error: 'e2', at: 1_000_001 }]);
     expect(await q.dead(1)).toHaveLength(1);
   });
 

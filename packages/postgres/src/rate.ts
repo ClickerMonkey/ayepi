@@ -60,16 +60,22 @@ function cells<V>(loaded: ReadonlyMap<string, V>): RateCells<V> & { readonly dir
  * ```
  */
 export function postgresRateStore(pool: PgPool, opts: PostgresRateStoreOptions = {}): PostgresRateStore {
-  const { prefix } = resolveOptions(opts);
+  const { prefix, schema, scope, table } = resolveOptions(opts);
   const idle = opts.idle ?? IDLE;
-  const ct = `${prefix}rate_counter`;
-  const bt = `${prefix}rate_bucket`;
+  const ct = table('rate_counter');
+  const bt = table('rate_bucket');
   const ready = started(() => migrate(pool, prefix, 'rate', [[
     `CREATE TABLE IF NOT EXISTS ${ct} (key text PRIMARY KEY, count double precision NOT NULL, reset bigint NOT NULL, expires_at bigint NOT NULL)`,
-    `CREATE INDEX IF NOT EXISTS ${ct}_expires ON ${ct} (expires_at)`,
+    `CREATE INDEX IF NOT EXISTS ${prefix}rate_counter_expires ON ${ct} (expires_at)`,
     `CREATE TABLE IF NOT EXISTS ${bt} (key text PRIMARY KEY, tokens double precision NOT NULL, ts bigint NOT NULL, expires_at bigint NOT NULL)`,
-    `CREATE INDEX IF NOT EXISTS ${bt}_expires ON ${bt} (expires_at)`,
-  ]]));
+    `CREATE INDEX IF NOT EXISTS ${prefix}rate_bucket_expires ON ${bt} (expires_at)`,
+  ]], {
+    schema,
+    tables: {
+      [ct]: { key: 'text', count: 'double precision', reset: 'bigint', expires_at: 'bigint' },
+      [bt]: { key: 'text', tokens: 'double precision', ts: 'bigint', expires_at: 'bigint' },
+    },
+  }));
   const readCounters = `SELECT key, count, reset FROM ${ct} WHERE key = ANY($1::text[])`;
   const writeCounter = `INSERT INTO ${ct} (key, count, reset, expires_at) VALUES ($1, $2, $3, $4)
     ON CONFLICT (key) DO UPDATE SET count = excluded.count, reset = excluded.reset, expires_at = excluded.expires_at`;
@@ -83,7 +89,7 @@ export function postgresRateStore(pool: PgPool, opts: PostgresRateStoreOptions =
    * The lock is on the base key (up to the first `|`): a sliding window keeps `<key>|<windowStart>` rows, so a hit on
    * `x` and a hit on a key spelled `x|1000` touch the same row and must queue on the same lock.
    */
-  const lockName = (key: string): string => `ayepi:rate:${prefix}:${key.split('|', 1)[0]}`;
+  const lockName = (key: string): string => `ayepi:rate:${scope}:${key.split('|', 1)[0]}`;
   let clock = 0;
   const sweep = every(opts.sweepEvery ?? SWEEP_EVERY, async () => {
     await pool.query(`DELETE FROM ${ct} WHERE expires_at <= $1`, [clock]);

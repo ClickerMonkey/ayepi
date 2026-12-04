@@ -26,16 +26,17 @@ import { postgresQueue, type PostgresQueue, type PostgresQueueOptions } from './
 import { postgresStore, type PostgresStore, type PostgresStoreOptions } from './store';
 import { postgresPubSub, type PostgresPubSub, type PostgresPubSubOptions } from './pubsub';
 
-export { DEFAULT_PREFIX, migrate, Prefix, transaction } from './db';
-export type { PgClient, PgNotification, PgPool, PgQueryable, PgResult, PostgresOptions, PostgresReady } from './db';
+export { DEFAULT_PREFIX, migrate, PostgresTableError, Prefix, Schema, transaction } from './db';
+export type { MigrateOptions, PgClient, PgNotification, PgPool, PgQueryable, PgResult, PostgresOptions, PostgresReady, TableColumns } from './db';
+export type { PgListenClient } from './listener';
 export { postgresQueue } from './queue';
-export type { PostgresQueue, PostgresQueueOptions, PostgresDeadLetter } from './queue';
+export type { PostgresQueue, PostgresQueueOptions, PostgresDeadLetter, PostgresDeadPage } from './queue';
 export { postgresStore } from './store';
 export type { PostgresStore, PostgresStoreOptions } from './store';
 export { postgresPubSub } from './pubsub';
 export type { PostgresPubSub, PostgresPubSubOptions } from './pubsub';
 
-/** Options for {@link postgresBackend}: the shared prefix and clock, and per-port options. */
+/** Options for {@link postgresBackend}: the shared prefix, schema and clock, and per-port options. */
 export interface PostgresBackendOptions extends PostgresOptions {
   readonly queue?: Omit<PostgresQueueOptions, keyof PostgresOptions>;
   readonly store?: Omit<PostgresStoreOptions, keyof PostgresOptions>;
@@ -51,7 +52,7 @@ export interface PostgresBackend extends Backend, PostgresReady {
 
 /** Create the `@ayepi/work` queue, store and pub/sub on `pool` — spread it into `createWork`. */
 export function postgresBackend(pool: PgPool, opts: PostgresBackendOptions = {}): PostgresBackend {
-  const shared: PostgresOptions = { prefix: opts.prefix, now: opts.now };
+  const shared: PostgresOptions = { prefix: opts.prefix, schema: opts.schema, now: opts.now };
   const queue = postgresQueue(pool, { ...shared, ...opts.queue });
   const store = postgresStore(pool, { ...shared, ...opts.store });
   const pubsub = postgresPubSub(pool, { ...shared, ...opts.pubsub });

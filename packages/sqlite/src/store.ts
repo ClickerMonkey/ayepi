@@ -8,8 +8,8 @@
  */
 
 import { z } from 'zod';
-import type { Store } from '@ayepi/work';
-import { every, resolveOptions, type SqliteDatabase, type SqliteOptions } from './db';
+import { assertDeletePrefix, DEFAULT_LIST_LIMIT, prefixEnd, type Store, type StoreKeysOptions } from '@ayepi/work';
+import { createTables, every, resolveOptions, type SqliteDatabase, type SqliteOptions } from './db';
 
 /** Options for {@link sqliteStore}. */
 export interface SqliteStoreOptions extends SqliteOptions {
@@ -22,12 +22,17 @@ export interface SqliteStore extends Store {
   get(key: string): string | undefined;
   set(key: string, value: string, ttl?: number): void;
   delete(key: string): void;
+  /** A page of the live keys starting with `prefix`, in byte order. */
+  keys(prefix: string, options?: StoreKeysOptions): string[];
+  /** Delete every key starting with `prefix` (not empty), expired ones included. */
+  deletePrefix(prefix: string): number;
   setIfNotExists(key: string, value: string, ttl?: number): boolean;
   increment(key: string, by: number, ttl?: number): number;
 }
 
 const SWEEP_EVERY = 1000;
 const ValueRow = z.object({ value: z.string() });
+const KeyRow = z.object({ key: z.string() });
 
 /**
  * Create the `@ayepi/work` {@link Store} on `db` (table `<prefix>kv`).
@@ -42,8 +47,10 @@ const ValueRow = z.object({ value: z.string() });
 export function sqliteStore(db: SqliteDatabase, opts: SqliteStoreOptions = {}): SqliteStore {
   const { prefix, now } = resolveOptions(opts);
   const t = `${prefix}kv`;
-  db.exec(`CREATE TABLE IF NOT EXISTS ${t} (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS ${t}_expires ON ${t}(expires_at) WHERE expires_at IS NOT NULL;`);
+  createTables(db, () => void db.exec(`CREATE TABLE IF NOT EXISTS ${t} (key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER) WITHOUT ROWID`), {
+    [t]: { key: 'TEXT', value: 'TEXT', expires_at: 'INTEGER' },
+  });
+  db.exec(`CREATE INDEX IF NOT EXISTS ${t}_expires ON ${t}(expires_at) WHERE expires_at IS NOT NULL`);
   const read = db.prepare(`SELECT value FROM ${t} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)`);
   /** One statement per expiry form: `?` (expires at a time) and `NULL` (kept until deleted). */
   const both = (sql: (expires: string) => string) => ({ at: db.prepare(sql('?')), never: db.prepare(sql('NULL')) });
@@ -61,6 +68,17 @@ export function sqliteStore(db: SqliteDatabase, opts: SqliteStoreOptions = {}): 
       expires_at = excluded.expires_at
     RETURNING value`);
   const purge = db.prepare(`DELETE FROM ${t} WHERE expires_at IS NOT NULL AND expires_at <= ?`);
+  /* the key range of a prefix; without an upper bound the second condition is left out */
+  const ranged = (upper: string) => ({
+    page: db.prepare(`SELECT key FROM ${t} WHERE key >= ?${upper} AND (? = 0 OR key > ?) AND (expires_at IS NULL OR expires_at > ?) ORDER BY key LIMIT ?`),
+    erase: db.prepare(`DELETE FROM ${t} WHERE key >= ?${upper}`),
+  });
+  const bounded = ranged(' AND key < ?');
+  const open = ranged('');
+  const range = (prefix: string): { statements: ReturnType<typeof ranged>; values: string[] } => {
+    const end = prefixEnd(prefix);
+    return end === undefined ? { statements: open, values: [prefix] } : { statements: bounded, values: [prefix, end] };
+  };
   const sweep = every(opts.sweepEvery ?? SWEEP_EVERY, () => void purge.run(now()));
 
   return {
@@ -75,6 +93,16 @@ export function sqliteStore(db: SqliteDatabase, opts: SqliteStoreOptions = {}): 
     },
     delete(key) {
       remove.run(key);
+    },
+    keys(keyPrefix, o = {}) {
+      const { statements, values } = range(keyPrefix);
+      const rows = statements.page.all(...values, Number(o.after !== undefined), o.after ?? '', now(), o.limit ?? DEFAULT_LIST_LIMIT);
+      return rows.map((r) => KeyRow.parse(r).key);
+    },
+    deletePrefix(keyPrefix) {
+      assertDeletePrefix(keyPrefix);
+      const { statements, values } = range(keyPrefix);
+      return statements.erase.run(...values).changes;
     },
     setIfNotExists(key, value, ttl) {
       sweep();

@@ -86,3 +86,26 @@ describe('redis backends over real Redis', () => {
     expect(got).toEqual(['ping']);
   });
 });
+
+describe('redisStore prefixes and redisPubSub listening over real Redis', () => {
+  it('lists and deletes by prefix, glob characters included', async (ctx) => {
+    if (!container) {return ctx.skip();}
+    const s = redisStore(client() as unknown as RedisCommandClient, { prefix: 'pfx:' });
+    for (const k of ['p[1]*:b', 'p[1]*:a', 'p1x:c']) {await s.set(k, 'v');}
+    expect(await s.keys!('p[1]*:')).toEqual(['p[1]*:a', 'p[1]*:b']);
+    expect(await s.deletePrefix!('p[1]*:')).toBe(2);
+    expect(await s.keys!('')).toEqual(['p1x:c']);
+  });
+
+  it('hears a message published once listening settles', async (ctx) => {
+    if (!container) {return ctx.skip();}
+    const a = redisPubSub(client() as unknown as RedisLike, { channel: 'listening' });
+    const b = redisPubSub(client() as unknown as RedisLike, { channel: 'listening' });
+    const heard: string[] = [];
+    a.subscribe((m) => heard.push(m));
+    await a.listening;
+    await b.publish('first');
+    await wait();
+    expect(heard).toEqual(['first']);
+  });
+});

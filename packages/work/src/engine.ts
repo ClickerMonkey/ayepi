@@ -17,7 +17,7 @@ import { unlimitedDoer, type Doer } from '@ayepi/core/doer';
 import { backoff, getDefaultRetryOptions, retry, RetryAbort, type RetryOptions } from '@ayepi/core/retry';
 import { defaultCodec, type JsonCodec } from './json';
 import { memoryBackend } from './memory';
-import type { Backend, PulledWork, PushOptions, Queue, QueueHold, QueueRemoveFilter } from './ports';
+import type { Backend, PulledWork, PushOptions, Queue, QueueHold, QueueRemoveFilter, RemovedItem } from './ports';
 import { assertRemoveFilter, mergeTags } from './tags';
 import { Napper, genId, identityLogWith, merge, sleep } from './internal';
 import { WorkCancelledError, WorkDelayError } from './errors';
@@ -27,6 +27,8 @@ import { createWorkStats } from './stats';
 import { defineWork } from './types';
 import type { StatValue } from '@ayepi/core/stats';
 import type {
+  CancelledWork,
+  CancelQueuedOptions,
   ActiveWork,
   AnyWorkBuilder,
   DependencyCondition,
@@ -744,25 +746,25 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     return [...byTag.values()].sort((a, b) => (a.tag < b.tag ? -1 : 1));
   };
   /**
-   * End the life behind a body removed from its queue as `'cancelled'`. Resolves `false` when there was nothing to
+   * End the life behind an item removed from its queue as `'cancelled'`. Resolves `undefined` when there was nothing to
    * end: an unreadable body, a superseded delivery, or a life that had already finished. A failure puts the item back
    * (flagged as cancelled, so a worker that pops it ends it) and rethrows.
    */
-  const cancelRemoved = async (body: string, request: CancelRequest): Promise<boolean> => {
+  const cancelRemoved = async ({ body, tags }: RemovedItem, request: CancelRequest): Promise<CancelledWork | undefined> => {
     let env: Envelope;
     try {
       env = JSON.parse(body) as Envelope;
     } catch {
-      return false;
+      return undefined;
     }
     try {
-      if ((await deliveryGuard({ body, handle: null, attempt: 2 }, env)) === 'stale') {return false;}
-      if ((await Promise.resolve(store.get(endKey(env)))) !== undefined) {return false;}
+      if ((await deliveryGuard({ body, handle: null, attempt: 2 }, env)) === 'stale') {return undefined;}
+      if ((await Promise.resolve(store.get(endKey(env)))) !== undefined) {return undefined;}
       await port(() => Promise.resolve(store.setIfNotExists(cancelKey(env.id), JSON.stringify(request), RESULT_TTL)));
       notify({ kind: 'cancel', id: env.id, reason: request.reason }); // a delivery of this life leased elsewhere aborts
       hearCancel(env.id, request);
       await cancelItem(null, env, null, request);
-      return true;
+      return { id: env.id, type: env.type, groupId: env.groupId, input: decodeInput(env), tags, body };
     } catch (err) {
       try {
         await pushEnvelope(env, Math.max(0, env.startAt - now()));
@@ -772,20 +774,30 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
       throw err;
     }
   };
+  /** A removed item's input as its handler would see it, or `undefined` when it cannot be decoded here. */
+  const decodeInput = (env: Envelope): unknown => {
+    try {
+      return codecFor(env.type).parse(env.input);
+    } catch {
+      return undefined;
+    }
+  };
   /** {@link WorkSystem.cancelQueued}. */
-  const cancelQueued = async (filter: Omit<QueueRemoveFilter, 'limit'>, reason?: string): Promise<number> => {
+  const cancelQueued = async (filter: Omit<QueueRemoveFilter, 'limit'>, options?: string | CancelQueuedOptions): Promise<number> => {
     assertRemoveFilter(filter);
+    const { reason, onRemoved }: CancelQueuedOptions = typeof options === 'string' ? { reason: options } : (options ?? {});
     const request: CancelRequest = reason === undefined ? {} : { reason };
     let cancelled = 0;
     for (const q of queuesWith('remove')) {
       for (;;) {
-        const bodies = await Promise.resolve(q.remove({ tags: filter.tags, anyTag: filter.anyTag, limit: CANCEL_BATCH }));
-        const ended = await Promise.allSettled(bodies.map((body) => cancelRemoved(body, request)));
-        for (const r of ended) {
-          if (r.status === 'rejected') {throw r.reason;}
-          if (r.value) {cancelled += 1;}
-        }
-        if (bodies.length < CANCEL_BATCH) {break;}
+        const removed = await Promise.resolve(q.remove({ tags: filter.tags, anyTag: filter.anyTag, limit: CANCEL_BATCH }));
+        const ended = await Promise.allSettled(removed.map((item) => cancelRemoved(item, request)));
+        const items = ended.flatMap((r) => (r.status === 'fulfilled' && r.value ? [r.value] : []));
+        cancelled += items.length;
+        if (items.length) {await onRemoved?.(items);} // reported even when another item of the batch failed
+        const failed = ended.find((r) => r.status === 'rejected');
+        if (failed) {throw failed.reason;}
+        if (removed.length < CANCEL_BATCH) {break;}
       }
     }
     return cancelled;

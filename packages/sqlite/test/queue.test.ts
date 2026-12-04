@@ -96,7 +96,7 @@ describe('sqliteQueue', () => {
     q.deadLetter('a', 'boom');
     c.advance(1);
     q.deadLetter('b', 'bang');
-    expect(q.dead()).toEqual([
+    expect(q.dead()).toMatchObject([
       { body: 'a', error: 'boom', at: c.now() - 1 },
       { body: 'b', error: 'bang', at: c.now() },
     ]);

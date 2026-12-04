@@ -51,7 +51,7 @@ structural interface the store and cache use.
 ### `redisBroker(client, opts?)`
 
 ```ts
-function redisBroker(client: RedisLike, opts?: RedisBrokerOptions): Broker
+function redisBroker(client: RedisLike, opts?: RedisBrokerOptions): RedisBroker
 ```
 
 Creates a Redis pub/sub `Broker`. Parameters:
@@ -135,6 +135,10 @@ interface RedisLike {
 function redisStore(client: RedisCommandClient, opts?: RedisStoreOptions): Store
 ```
 
+It also implements the store's optional `keys(prefix, { limit?, after? })` and `deletePrefix(prefix)`. Redis
+keeps no key order, so each call walks the keyspace with `SCAN` (and `keys` sorts what matches): use them for
+occasional cleanup and dashboards, not on a hot path. Glob characters in a prefix are matched literally.
+
 A Redis-backed [`@ayepi/work`](./ayepi-work.md) `Store` (the get/set + compare-and-set port;
 see [ayepi-work-ports.md](./ayepi-work-ports.md)). You normally never call its methods
 yourself — you hand it to `createWork({ store: redisStore(client), … })` and the engine
@@ -156,8 +160,13 @@ wrapped in `retry`):
 ### `redisPubSub(client, opts?)`
 
 ```ts
-function redisPubSub(client: RedisLike, opts?: RedisBrokerOptions): PubSub
+function redisPubSub(client: RedisLike, opts?: RedisBrokerOptions): PubSub & RedisBroker
+interface RedisBroker extends Broker { readonly listening: Promise<void> }
 ```
+
+`listening` (on `redisBroker` too) settles once Redis confirms the subscription, so what other instances publish
+afterwards is heard: `pubsub.subscribe(l); await pubsub.listening`. It is resolved before the first `subscribe`
+and rejects if subscribing failed.
 
 The [`@ayepi/work`](./ayepi-work.md) `PubSub` backed by Redis pub/sub. It is **literally
 `redisBroker`** — the `@ayepi/core` `Broker` and the `@ayepi/work` `PubSub` ports are

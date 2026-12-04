@@ -98,7 +98,7 @@ implements it (see [`MemoryQueue` test extras](#memoryqueue-test-extras)); the S
 
 ### Priority, tags, holds and queries
 
-| Queue | priority | tags | holds | queries + removal |
+| Queue | priority | tags | holds | queries, updates + removal |
 |---|---|---|---|---|
 | `memoryQueue` | yes | yes | yes | yes |
 | `postgresQueue` | yes | yes (GIN index) | yes | yes |
@@ -119,7 +119,8 @@ interface QueueQueries {
   count(filter?: QueueFilter): number | Promise<number>
   countBy(prefix: string): Record<string, number> | Promise<Record<string, number>>  // countBy('type:')
   list(options?: QueueListOptions): QueuedItem[] | Promise<QueuedItem[]>
-  remove(filter: QueueRemoveFilter): string[] | Promise<string[]>                    // bodies, oldest first
+  update(id: string, changes: QueueUpdate): boolean | Promise<boolean>              // an unleased item, in place
+  remove(filter: QueueRemoveFilter): RemovedItem[] | Promise<RemovedItem[]>         // { id, body, tags }, oldest first
 }
 
 interface QueueFilter {
@@ -127,11 +128,27 @@ interface QueueFilter {
   readonly anyTag?: readonly string[]  // at least one of these ([] matches nothing)
   readonly leased?: boolean            // under a live lease (a lapsed lease is not)
   readonly visible?: boolean           // unleased and past its delay (held or not)
+  readonly minPriority?: number        // priority at least / at most
+  readonly maxPriority?: number
+  readonly visibleAfter?: number       // visibleAt later / earlier than this (epoch ms)
+  readonly visibleBefore?: number
 }
-interface QueueListOptions extends QueueFilter { readonly limit?: number /* 100 */; readonly after?: string; readonly bodies?: boolean }
+type QueueOrder = 'id' | 'next' | 'visibleAt'
+interface QueueListOptions extends QueueFilter { readonly limit?: number /* 100 */; readonly order?: QueueOrder /* 'id' */; readonly after?: string; readonly bodies?: boolean }
 interface QueueRemoveFilter { readonly tags?: readonly string[]; readonly anyTag?: readonly string[]; readonly limit?: number }
-interface QueuedItem { id: string; tags: readonly string[]; priority: number; attempt: number; leased: boolean; visibleAt: number; body?: string }
+interface QueuedItem { id: string; tags: readonly string[]; priority: number; attempt: number; leased: boolean; visibleAt: number; createdAt: number; cursor: string; body?: string }
+interface RemovedItem { id: string; body: string; tags: readonly string[] }
+interface QueueUpdate { body?: string; tags?: readonly string[]; priority?: number }
 ```
+
+- **Order and paging.** `'id'` is push order (oldest first), `'next'` is higher priority then earlier
+  `visibleAt`, `'visibleAt'` is earlier `visibleAt` (waiting longest, or due soonest; a leased item's is its lease
+  deadline, so add `leased: false` for waiting items). Pass the last item's `cursor` as `after`, with the same
+  `order`; in id order the cursor is the id.
+- **`update`** replaces what it is given on an item no worker holds, keeping its id, attempts and delay, and
+  resolves `false` otherwise. `tags` is the whole list; `classify` is not run. The engine rebuilds an item from
+  its own envelope when it pushes it again (a retry, a reschedule), so an edit lasts for the queued delivery; use
+  `WorkSystemOptions.tags` for tags computed on every push.
 
 - **Priority is strict.** A higher priority is always leased first, so a steady supply of it keeps lower
   priorities waiting. Lapsed leases are redelivered before fresh items of any priority on `postgresQueue`.
@@ -141,7 +158,8 @@ interface QueuedItem { id: string; tags: readonly string[]; priority: number; at
   engine: removing a work item behind its back leaves its group open and its waiters hanging, so on a queue the
   engine drives use [`WorkSystem.cancelQueued`](./ayepi-work.md#holding-and-cancelling-queued-work-by-tag).
 - A custom queue implements any of these methods or none. `mergeTags`, `queuePriority`, `assertRemoveFilter`,
-  `DEFAULT_LIST_LIMIT` and the `QueueClassifier` type (`(body: string) => readonly string[]`) are exported for it.
+  `listCursor`, `parseListCursor`, `compareQueued`, `DEFAULT_LIST_LIMIT` and the `QueueClassifier` type
+  (`(body: string) => readonly string[]`) are exported for it.
 
 ### `PubSub` — best-effort cross-instance fanout
 
@@ -152,8 +170,15 @@ every published string. Used to wake distributed waiters and nudge gates.
 interface PubSub {
   publish(message: string): void | Promise<void>
   subscribe(listener: (message: string) => void): () => void  // returns an unsubscribe fn
+  readonly listening?: Promise<void>  // settles once subscribers receive other instances' messages
 }
 ```
+
+- A subscription that takes a moment to start (`postgresPubSub`, `redisPubSub`) exposes `listening`:
+  `subscribe(l); await pubsub.listening` before relying on the next remote message. Backends that receive at once
+  (memory, SQLite) leave it out; awaiting `undefined` is harmless.
+- A listener that throws never stops the other listeners or fails `publish`. The bundled implementations report
+  it to their `onError` option.
 
 ### `Store` — key/value with TTL + compare-and-set
 
@@ -169,8 +194,16 @@ interface Store {
   setIfNotExists(key: string, value: string, ttl?: number): boolean | Promise<boolean>
   // atomic add (may be negative); returns the new value. Backs the group open-counter.
   increment?(key: string, by: number, ttl?: number): number | Promise<number>
+  // a page of the live keys starting with prefix, in key order
+  keys?(prefix: string, options?: { limit?: number /* 100 */; after?: string }): string[] | Promise<string[]>
+  // delete every key starting with prefix (refused when empty); resolves to the count
+  deletePrefix?(prefix: string): number | Promise<number>
 }
 ```
+
+`keys` and `deletePrefix` are implemented by `memoryStore`, `sqliteStore`, `postgresStore` and `redisStore`
+(which walks the keyspace with `SCAN`). The engine does not need them. `assertDeletePrefix` and `prefixEnd` (the
+upper bound of a prefix's key range) are exported for custom stores.
 
 > **`increment` is optional but important.** When absent, the engine falls back to a
 > non-atomic get+set for the group open-work counter — **safe only on a single process**.
@@ -211,7 +244,7 @@ atomic `setIfNotExists`/`increment`, in-process fanout). Exported as four factor
 
 ```ts
 function memoryQueue(opts?: MemoryQueueOptions): MemoryQueue
-function memoryPubSub(): PubSub
+function memoryPubSub(opts?: { onError?: (err: unknown) => void }): PubSub
 function memoryStore(opts?: MemoryOptions): Store
 function memoryBackend(opts?: MemoryBackendOptions): Backend  // the three together, sharing one clock
 
@@ -287,6 +320,7 @@ reach it via `w.backend.queue`:
 interface MemoryQueue extends Queue {       // plus QueueHolds and QueueQueries, synchronous
   pop(max: number, visibility: number): PulledWork[]  // synchronous
   readonly dead: readonly DeadLettered[]              // items moved to the dead-letter sink
+  deadCount(): number
   size(): number                                       // count still in the queue (leased or visible)
 }
 

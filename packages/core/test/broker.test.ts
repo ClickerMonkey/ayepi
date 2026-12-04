@@ -4,6 +4,20 @@ import { localBroker, server, spec, endpoint, implement, type Broker } from '../
 import { api, inProcess, wait, coreHandlers, restHandlers } from './fixture';
 
 describe('localBroker', () => {
+  it('a subscriber that throws is reported and the rest still hear', () => {
+    const errors: unknown[] = [];
+    const heard: string[] = [];
+    for (const b of [localBroker({ onError: (e) => errors.push(e) }), localBroker()]) {
+      b.subscribe(() => {
+        throw new Error('bad');
+      });
+      b.subscribe((m) => heard.push(m));
+      void b.publish('m');
+    }
+    expect(heard).toEqual(['m', 'm']);
+    expect(errors).toHaveLength(1);
+  });
+
   it('fans out to subscribers and unsubscribe stops delivery', () => {
     const b = localBroker();
     const got: string[] = [];

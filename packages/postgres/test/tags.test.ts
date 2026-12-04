@@ -103,16 +103,16 @@ describe('postgresQueue tags', () => {
     expect(await q.countBy('type:')).toEqual({ 'type:x': 2, 'type:y': 1 });
     const page = await q.list({ limit: 2 });
     expect(page).toEqual([
-      { id: '1', tags: ['type:x', 'run:1'], priority: 2, attempt: 1, leased: true, visibleAt: c.now() + 100 },
-      { id: '2', tags: ['type:y', 'run:1'], priority: 0, attempt: 0, leased: false, visibleAt: c.now() },
+      { id: '1', tags: ['type:x', 'run:1'], priority: 2, attempt: 1, leased: true, visibleAt: c.now() + 100, createdAt: c.now(), cursor: '1' },
+      { id: '2', tags: ['type:y', 'run:1'], priority: 0, attempt: 0, leased: false, visibleAt: c.now(), createdAt: c.now(), cursor: '2' },
     ]);
     const rest = await q.list({ after: page[1]!.id, bodies: true });
     expect(rest.map((i) => [i.body, i.tags])).toEqual([['c', ['type:x']], ['d', []]]);
-    await expect(q.list({ after: 'x' })).rejects.toThrow('item id');
-    expect(await q.remove({ tags: ['run:1'] })).toEqual(['b']);
+    await expect(q.list({ after: 'x' })).rejects.toThrow('not a list cursor');
+    expect(await q.remove({ tags: ['run:1'] })).toEqual([{ id: '2', body: 'b', tags: ['type:y', 'run:1'] }]);
     expect(await q.remove({ tags: ['run:1'] })).toEqual([]);
     c.advance(100);
-    expect(await q.remove({ anyTag: ['type:x'], limit: 1 })).toEqual(['a']);
+    expect((await q.remove({ anyTag: ['type:x'], limit: 1 })).map((i) => i.body)).toEqual(['a']);
     await q.ack(leased!);
     expect(await q.size()).toBe(2);
     await expect(q.remove({})).rejects.toThrow('tag filter');

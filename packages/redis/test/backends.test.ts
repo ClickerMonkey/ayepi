@@ -54,7 +54,8 @@ class MockRedis implements RedisCommandClient {
   scan(cursor: string | number, ...args: (string | number)[]): Promise<[string, string[]]> {
     this.gate('scan');
     const match = String(args[args.indexOf('MATCH') + 1]);
-    const re = new RegExp('^' + match.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+    const source = match.replace(/\\(.)|(\*)|([.+?^${}()|[\]\\])/g, (_m, escaped: string, star: string, special: string) => (star ? '.*' : '\\' + (escaped ?? special)));
+    const re = new RegExp('^' + source + '$');
     const all = [...this.data.keys(), ...this.phantom].filter((k) => re.test(k));
     const start = Number(cursor) || 0;
     const page = all.slice(start, start + this.scanPageSize);
@@ -190,5 +191,45 @@ describe('redisPubSub', () => {
     ps.subscribe((m) => got.push(m));
     await ps.publish('hello');
     expect(got).toEqual(['hello']);
+  });
+});
+
+describe('redisStore prefixes', () => {
+  it('lists keys in order by page and deletes a prefix, taking glob characters literally', async () => {
+    const client = new MockRedis();
+    client.scanPageSize = 2;
+    const s = redisStore(client, { prefix: 'ns:' });
+    for (const k of ['p*b', 'p*a', 'p*c', 'pxa']) {await s.set(k, 'v');}
+    client.data.set('other', 'v');
+    expect(await s.keys!('p*')).toEqual(['p*a', 'p*b', 'p*c']);
+    expect(await s.keys!('p*', { after: 'p*a', limit: 1 })).toEqual(['p*b']);
+    expect(await s.deletePrefix!('p*')).toBe(3);
+    expect(await s.keys!('')).toEqual(['pxa']);
+    await expect(Promise.resolve(s.deletePrefix!(''))).rejects.toThrow('non-empty');
+  });
+});
+
+describe('redisPubSub listening', () => {
+  const client = (subscribe: () => Promise<unknown>): RedisLike => {
+    const c: RedisLike = { publish: () => 0, subscribe, unsubscribe: () => {}, duplicate: () => c, on: () => {} };
+    return c;
+  };
+
+  it('settles when Redis confirms the subscription, and rejects when it fails', async () => {
+    let confirm!: () => void;
+    const ok = redisPubSub(client(() => new Promise<void>((r) => (confirm = r))));
+    await ok.listening;
+    let settled = false;
+    ok.subscribe(() => {});
+    void ok.listening.then(() => (settled = true));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(settled).toBe(false);
+    confirm();
+    await ok.listening;
+    const errors: unknown[] = [];
+    const bad = redisPubSub(client(() => Promise.reject(new Error('no'))), { onError: (e) => errors.push(e) });
+    bad.subscribe(() => {});
+    await expect(bad.listening).rejects.toThrow('no');
+    expect(errors).toHaveLength(1);
   });
 });

@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, afterEach, inject } from 'vitest';
 import pg from 'pg';
-import { postgresPubSub, postgresQueue, postgresStore } from '../src/index';
+import { postgresPubSub, postgresQueue, postgresStore, transaction } from '../src/index';
 import { postgresRateStore } from '../src/rate';
 import { fresh, until, wait } from './helpers';
 
@@ -145,7 +145,8 @@ describe('postgresQueue on a real server', () => {
   it('dead letters', async () => {
     const q = postgresQueue(replica(), { prefix: fresh() });
     await q.deadLetter('body', 'boom');
-    expect(await q.dead()).toEqual([{ body: 'body', error: 'boom', at: expect.any(Number) }]);
+    expect(await q.dead()).toMatchObject([{ body: 'body', error: 'boom' }]);
+    expect(await q.deadCount()).toBe(1);
   });
 
   it('replicas starting at once migrate once', async () => {
@@ -325,7 +326,7 @@ describe('postgresQueue holds and removal on a real server', () => {
         for (;;) {
           const got = await queues[w % 4]!.remove({ tags: ['job'], limit: 5 });
           if (got.length === 0) {break;}
-          removed.push(...got);
+          removed.push(...got.map((i) => i.body));
         }
       }),
     ]);
@@ -360,5 +361,71 @@ describe('postgresQueue holds and removal on a real server', () => {
     const behind = await timePop();
     console.log(`pop: ${open.toFixed(2)}ms with no holds, ${behind.toFixed(2)}ms behind 50k held items`);
     expect(await q.count({ leased: true })).toBe(40);
+  });
+});
+
+describe('listening, schemas and transactions on a real server', () => {
+  it('two pub/subs on a pool of two leave a connection for queries, and hear from the moment listening settles', async () => {
+    const pool = replica(2);
+    const other = replica();
+    const [p1, p2] = [fresh(), fresh()];
+    const a = pubsub(pool, { prefix: p1 });
+    const b = pubsub(pool, { prefix: p2 });
+    const heard: string[] = [];
+    a.subscribe((m) => heard.push(m));
+    b.subscribe((m) => heard.push(m));
+    await Promise.all([a.listening, b.listening]);
+    expect((await pool.query('SELECT 1 AS n')).rows).toEqual([{ n: 1 }]);
+    await pubsub(other, { prefix: p1 }).publish('one');
+    await pubsub(other, { prefix: p2 }).publish('two');
+    await until(() => heard.length === 2);
+    expect(heard.sort()).toEqual(['one', 'two']);
+  });
+
+  it('listens on a pg Client of its own, leaving a pool of one to the queries', async () => {
+    const pool = replica(1);
+    const prefix = fresh();
+    const url = inject('postgresUrl');
+    const a = pubsub(pool, { prefix, listenClient: () => new pg.Client({ connectionString: url }) });
+    const heard: string[] = [];
+    a.subscribe((m) => heard.push(m));
+    await a.listening;
+    await pool.query('SELECT 1');
+    await pubsub(replica(), { prefix }).publish('hi');
+    await until(() => heard.length === 1);
+  });
+
+  it('works wholly inside a schema, and refuses a foreign table there', async () => {
+    const pool = replica();
+    const prefix = fresh();
+    const schema = `s_${prefix}`.toLowerCase();
+    const q = postgresQueue(pool, { prefix, schema });
+    const store = postgresStore(pool, { prefix, schema });
+    await Promise.all([q.ready, store.ready]);
+    await q.push('a', { tags: ['t'], priority: 1 });
+    await store.set('run:1:a', 'v');
+    await store.set('run:2:a', 'v');
+    expect(await store.keys('run:1:')).toEqual(['run:1:a']);
+    expect(await store.deletePrefix('run:')).toBe(2);
+    expect((await q.list({ order: 'next' }))[0]).toMatchObject({ priority: 1, tags: ['t'] });
+    const other = fresh();
+    await pool.query(`CREATE TABLE "${schema}".${other}kv (key text PRIMARY KEY, value text NOT NULL, expires_at timestamptz)`);
+    await expect(postgresStore(pool, { prefix: other, schema }).ready).rejects.toThrow('timestamp with time zone');
+  });
+
+  it('holds and removes atomically with the application\'s own writes', async () => {
+    const pool = replica();
+    const prefix = fresh();
+    const q = postgresQueue(pool, { prefix });
+    await q.push('a', { tags: ['run:1'] });
+    await expect(transaction(pool, async (c) => {
+      await q.hold('run:1', undefined, c);
+      expect(await q.remove({ tags: ['run:1'] }, c)).toHaveLength(1);
+      throw new Error('abort');
+    })).rejects.toThrow('abort');
+    expect(await q.size()).toBe(1);
+    expect(await q.holds()).toEqual([]);
+    const removed = await transaction(pool, async (c) => q.remove({ tags: ['run:1'] }, c));
+    expect(removed.map((i) => i.body)).toEqual(['a']);
   });
 });

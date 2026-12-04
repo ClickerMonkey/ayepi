@@ -43,6 +43,8 @@ export type {
   WorkSystem,
   WorkSystemOptions,
   WorkTagInfo,
+  CancelledWork,
+  CancelQueuedOptions,
   Work,
   WorkResult,
   GroupItem,
@@ -95,9 +97,10 @@ export { adaptiveDelay } from './adaptive';
 export type { AdaptiveDelay, AdaptiveDelayOptions } from './adaptive';
 
 /* ---- ports ---- */
-export type { Queue, PubSub, Store, Backend, PulledWork, PushOptions, QueueHold, QueueHolds, QueueQueries, QueueFilter, QueueRemoveFilter, QueueListOptions, QueuedItem } from './ports';
-export { mergeTags, queuePriority, assertRemoveFilter, DEFAULT_LIST_LIMIT } from './tags';
-export type { QueueClassifier } from './tags';
+export type { Queue, PubSub, Store, Backend, PulledWork, PushOptions, QueueHold, QueueHolds, QueueQueries, QueueFilter, QueueRemoveFilter, QueueListOptions, QueuedItem, QueueOrder, QueueUpdate, RemovedItem, StoreKeysOptions } from './ports';
+export { mergeTags, queuePriority, assertRemoveFilter, listCursor, parseListCursor, compareQueued, DEFAULT_LIST_LIMIT } from './tags';
+export type { QueueClassifier, QueuePosition } from './tags';
+export { assertDeletePrefix, prefixEnd } from './prefix';
 
 /* ---- JSON codec ---- */
 export { defaultCodec } from './json';
@@ -105,7 +108,7 @@ export type { JsonCodec } from './json';
 
 /* ---- bundled in-memory backend ---- */
 export { memoryQueue, memoryPubSub, memoryStore, memoryBackend } from './memory';
-export type { MemoryOptions, MemoryQueue, MemoryQueueOptions, MemoryQueuePersistence, MemoryBackendOptions, QueueFsLike, DeadLettered } from './memory';
+export type { MemoryOptions, MemoryPubSubOptions, MemoryQueue, MemoryQueueOptions, MemoryQueuePersistence, MemoryBackendOptions, QueueFsLike, DeadLettered } from './memory';
 
 /* ---- doers (re-exported from @ayepi/core/doer for convenience) ---- */
 export { unlimitedDoer, balancedDoer, priorityDoer, ageDoer } from '@ayepi/core/doer';
