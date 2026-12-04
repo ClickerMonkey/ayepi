@@ -170,6 +170,9 @@ The returned [`Queue`](./ayepi-work-ports.md#queue--the-durable-work-log) maps o
 | `fail(pulled, delay?)` | `ChangeMessageVisibility` | returns the message early: `VisibilityTimeout` = `ceil((delay ?? 0)/1000)` s, **clamped to ≤ 43200 s** |
 | `size()` | `GetQueueAttributes` | reads `ApproximateNumberOfMessages` and returns it as a number (`0` when absent) |
 
+SQS cannot order by priority or find messages by tag: `PushOptions.priority` and `tags` are ignored, and the queue
+has no [holds or queries](./ayepi-work-ports.md#priority-tags-holds-and-queries).
+
 **SQS range clamping (far-future scheduling).** SQS rejects out-of-range values, so the queue
 clamps each duration into SQS's allowed range: `DelaySeconds` to **0–900 s** (15 min) on `push`,
 and `VisibilityTimeout` to **0–43200 s** (12 h) on `pop`/`heartbeat`/`fail`. This is what lets

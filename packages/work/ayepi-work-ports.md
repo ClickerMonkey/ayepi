@@ -46,11 +46,16 @@ interface Queue {
   fail(pulled: PulledWork, delay?: number): void | Promise<void>              // return to queue, visible after `delay`
   deadLetter?(body: string, error: string): void | Promise<void>             // optional dead-letter sink
   size?(): number | Promise<number>                                          // optional approx depth — feeds onBacklog's `queued`
+  // optional capabilities — see "Priority, tags, holds and queries"
+  hold?; release?; holds?                                                    // QueueHolds
+  count?; countBy?; list?; remove?                                           // QueueQueries
 }
 
 interface PushOptions {
   readonly delay?: number      // delay before first visible (backoff / scheduled work)
   readonly dedupeKey?: string  // optional idempotency key — best-effort, not all backends dedupe
+  readonly priority?: number   // higher is leased first (default 0); a backend that cannot order ignores it
+  readonly tags?: readonly string[] // labels for holds and queries; a backend without tags ignores them
 }
 
 interface PulledWork {
@@ -90,6 +95,53 @@ implements it (see [`MemoryQueue` test extras](#memoryqueue-test-extras)); the S
 > so a failed `push` (e.g. a backend that exhausts its retries) can't leave a group stuck open and
 > hang an awaiting handle. A custom backend only needs to honor the port contracts above; these
 > invariants are the engine's own.
+
+### Priority, tags, holds and queries
+
+| Queue | priority | tags | holds | queries + removal |
+|---|---|---|---|---|
+| `memoryQueue` | yes | yes | yes | yes |
+| `postgresQueue` | yes | yes (GIN index) | yes | yes |
+| `sqliteQueue` | yes | yes (scanned) | yes | yes |
+| `sqsQueue` | ignored | ignored | no | no (`size` only) |
+
+The engine passes each item's `priority` and tags on every push, retries and reschedules included. An item's tags
+are its type's (`WorkOptions.tags`), the system's (`WorkSystemOptions.tags(info)`) and its own instance tags.
+
+```ts
+interface QueueHolds {
+  hold(tag: string, info?: unknown): void | Promise<void>   // re-holding replaces info
+  release(tag: string): void | Promise<void>
+  holds(): QueueHold[] | Promise<QueueHold[]>               // { tag, info?, createdAt }, by tag
+}
+
+interface QueueQueries {
+  count(filter?: QueueFilter): number | Promise<number>
+  countBy(prefix: string): Record<string, number> | Promise<Record<string, number>>  // countBy('type:')
+  list(options?: QueueListOptions): QueuedItem[] | Promise<QueuedItem[]>
+  remove(filter: QueueRemoveFilter): string[] | Promise<string[]>                    // bodies, oldest first
+}
+
+interface QueueFilter {
+  readonly tags?: readonly string[]    // all of these ([] adds no condition)
+  readonly anyTag?: readonly string[]  // at least one of these ([] matches nothing)
+  readonly leased?: boolean            // under a live lease (a lapsed lease is not)
+  readonly visible?: boolean           // unleased and past its delay (held or not)
+}
+interface QueueListOptions extends QueueFilter { readonly limit?: number /* 100 */; readonly after?: string; readonly bodies?: boolean }
+interface QueueRemoveFilter { readonly tags?: readonly string[]; readonly anyTag?: readonly string[]; readonly limit?: number }
+interface QueuedItem { id: string; tags: readonly string[]; priority: number; attempt: number; leased: boolean; visibleAt: number; body?: string }
+```
+
+- **Priority is strict.** A higher priority is always leased first, so a steady supply of it keeps lower
+  priorities waiting. Lapsed leases are redelivered before fresh items of any priority on `postgresQueue`.
+- **Holds** stop new leases only, redelivery of a lapsed lease included. A held item spends no attempt; an item
+  already leased runs on. Holds belong to one queue (a named queue has its own).
+- **`remove`** deletes unleased items only, and refuses a filter that names no tag. It knows nothing of the
+  engine: removing a work item behind its back leaves its group open and its waiters hanging, so on a queue the
+  engine drives use [`WorkSystem.cancelQueued`](./ayepi-work.md#holding-and-cancelling-queued-work-by-tag).
+- A custom queue implements any of these methods or none. `mergeTags`, `queuePriority`, `assertRemoveFilter`,
+  `DEFAULT_LIST_LIMIT` and the `QueueClassifier` type (`(body: string) => readonly string[]`) are exported for it.
 
 ### `PubSub` — best-effort cross-instance fanout
 
@@ -185,7 +237,10 @@ interface MemoryQueuePersistence {
   readonly fs?: QueueFsLike                     // injected fs (default synchronous node:fs)
   readonly onError?: (err: unknown) => void     // observe a corrupt-file load / failed write (best-effort)
 }
-interface MemoryQueueOptions extends MemoryOptions, MemoryQueuePersistence {}
+interface MemoryQueueOptions extends MemoryOptions, MemoryQueuePersistence {
+  readonly priority?: boolean                  // default true; false = push order
+  readonly classify?: QueueClassifier          // tags derived from each body at push
+}
 interface MemoryBackendOptions extends MemoryOptions {
   readonly queue?: MemoryQueuePersistence       // file-back the queue; store/pubsub stay in memory
 }
@@ -229,7 +284,7 @@ const sum = await podA.enqueue(add({ a: 1, b: 2 })).result() // may run on eithe
 reach it via `w.backend.queue`:
 
 ```ts
-interface MemoryQueue extends Queue {
+interface MemoryQueue extends Queue {       // plus QueueHolds and QueueQueries, synchronous
   pop(max: number, visibility: number): PulledWork[]  // synchronous
   readonly dead: readonly DeadLettered[]              // items moved to the dead-letter sink
   size(): number                                       // count still in the queue (leased or visible)

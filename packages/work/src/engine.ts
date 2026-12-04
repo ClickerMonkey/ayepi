@@ -17,7 +17,8 @@ import { unlimitedDoer, type Doer } from '@ayepi/core/doer';
 import { backoff, getDefaultRetryOptions, retry, RetryAbort, type RetryOptions } from '@ayepi/core/retry';
 import { defaultCodec, type JsonCodec } from './json';
 import { memoryBackend } from './memory';
-import type { Backend, PulledWork, Queue } from './ports';
+import type { Backend, PulledWork, PushOptions, Queue, QueueHold, QueueRemoveFilter } from './ports';
+import { assertRemoveFilter, mergeTags } from './tags';
 import { Napper, genId, identityLogWith, merge, sleep } from './internal';
 import { WorkCancelledError, WorkDelayError } from './errors';
 import { DEPENDENCY_TYPE, dependencyHandler, dependency } from './dependency';
@@ -72,6 +73,8 @@ const SCHED_LEASE_TTL = 90_000;
 const STOP_DRAIN = 5000;
 /** A dependency dead-letters on timeout rather than retrying. */
 const DEP_RETRY_ATTEMPTS = 1;
+/** Items {@link WorkSystem.cancelQueued} removes from a queue at a time. */
+const CANCEL_BATCH = 500;
 /** Default max messages redriven from the DLQ per idle poll. */
 const REDRIVE_DEFAULT = 10;
 
@@ -86,6 +89,8 @@ interface Envelope {
   readonly attempt: number;
   readonly priority: number;
   readonly group?: string;
+  /** Queue-time tags, passed on to everything this item queues (the type's and system's tags are added at each push). */
+  readonly tags?: readonly string[];
   readonly retry: RetryOptions;
   /** Absolute deadline (epoch ms); past it the item expires instead of retrying. */
   readonly deadline?: number;
@@ -124,6 +129,8 @@ interface Resolved {
   readonly retry: RetryOptions;
   readonly priority: number;
   readonly group?: string;
+  /** Queue-time and computed tags (inherited by what the item queues). */
+  readonly tags?: readonly string[];
   /** Absolute deadline (epoch ms), from `deadline`/`timeout`. */
   readonly deadline?: number;
   readonly skipQueue: boolean;
@@ -238,7 +245,9 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     const tOpts = registry.get(type)?.def.options;
     const computed = tOpts?.options?.(input as never) ?? {};
     const timeout = qOpts?.timeout ?? computed.timeout ?? tOpts?.timeout;
+    const tags = mergeTags(computed.tags, qOpts?.tags);
     return {
+      tags: tags.length ? tags : undefined,
       delay: qOpts?.delay ?? computed.delay ?? 0,
       runAt: qOpts?.runAt ?? computed.runAt, // absolute schedule wins over delay (resolved into startAt at submit)
       priority: qOpts?.priority ?? computed.priority ?? tOpts?.priority ?? 0,
@@ -376,7 +385,15 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
 
   /* ---- queued enqueue plumbing ---- */
   /** Push an envelope onto **its type's** queue (default or per-type), invisible for `delay` ms. */
-  const pushEnvelope = (env: Envelope, delay: number): Promise<void> => port(() => Promise.resolve(queueFor(env.type).push(JSON.stringify(env), { delay })).then(() => undefined));
+  const pushEnvelope = (env: Envelope, delay: number): Promise<void> => {
+    const options = pushOptions(env, delay);
+    return port(() => Promise.resolve(queueFor(env.type).push(JSON.stringify(env), options)).then(() => undefined));
+  };
+  /** What the queue is told about an envelope: its delay, priority and tags (type + system + inherited). */
+  const pushOptions = (env: Envelope, delay: number): PushOptions => {
+    const tags = mergeTags(registry.get(env.type)?.def.options.tags, opts.tags?.({ id: env.id, type: env.type, groupId: env.groupId, parent: env.parent }), env.tags);
+    return { delay, ...(env.priority ? { priority: env.priority } : {}), ...(tags.length ? { tags } : {}) };
+  };
   /** Resolve when a deferred/scheduled item should next run (absolute epoch ms). */
   const resolveRunAt = (when: { runAt?: number; delay?: number }): number => when.runAt ?? now() + (when.delay ?? 0);
 
@@ -387,7 +404,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
       await groupIncr(groupId, +1); // acquire a group hold (released when the item later settles)
       try {
         await setState({ id, type, status: 'pending', attempt: 1, queueAt, startAt, priority: ro.priority, group: ro.group }, groupId);
-        await pushEnvelope({ id, type, groupId, input: codecFor(type).stringify(input), queueAt, startAt, attempt: 1, priority: ro.priority, group: ro.group, retry: ro.retry, deadline: ro.deadline, parent: meta?.parent, dependents: meta?.dependents }, Math.max(0, startAt - queueAt));
+        await pushEnvelope({ id, type, groupId, input: codecFor(type).stringify(input), queueAt, startAt, attempt: 1, priority: ro.priority, group: ro.group, tags: ro.tags, retry: ro.retry, deadline: ro.deadline, parent: meta?.parent, dependents: meta?.dependents }, Math.max(0, startAt - queueAt));
       } catch (err) {
         await undoHold(groupId); // the item never made it onto the queue → release the hold so the group can still settle
         throw err;
@@ -396,9 +413,12 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
       emit({ kind: 'queued', id, type, groupId, parent: meta?.parent, dependents: meta?.dependents, at: queueAt });
     })();
   };
-  /** Submit a built {@link Work} (used by the result-apply walk), carrying its parent/dependents metadata. */
-  const submitWork = (work: Work, groupId: string, options?: WorkInstanceOptions, meta?: { parent?: string; dependents?: readonly string[] }): Promise<void> =>
-    submitQueued(work.id, work.type, work.input, groupId, resolveOptions(work.type, work.input, options), meta);
+  /** Submit a built {@link Work} (used by the result-apply walk), carrying its parent/dependents metadata and inherited tags. */
+  const submitWork = (work: Work, groupId: string, options?: WorkInstanceOptions, meta?: { parent?: string; dependents?: readonly string[]; tags?: readonly string[] }): Promise<void> => {
+    const ro = resolveOptions(work.type, work.input, options);
+    const tags = mergeTags(meta?.tags, ro.tags);
+    return submitQueued(work.id, work.type, work.input, groupId, { ...ro, tags: tags.length ? tags : undefined }, meta);
+  };
 
   /* ---- delivery handoff: a retry/reschedule moves the item onto a fresh message ---- */
   /** The key holding the live re-pushed delivery (`<seq>:<token>`) of one item's life; absent while the first delivery is live. */
@@ -608,7 +628,7 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     const queueAt = now();
     const startAt = ro.runAt ?? queueAt + ro.delay;
     const builder = registry.get(type);
-    const env: Envelope = { id, type, groupId, input: codecFor(type).stringify(input), queueAt, startAt, attempt: 1, priority: ro.priority, group: ro.group, retry: ro.retry };
+    const env: Envelope = { id, type, groupId, input: codecFor(type).stringify(input), queueAt, startAt, attempt: 1, priority: ro.priority, group: ro.group, tags: ro.tags, retry: ro.retry };
     return (async () => {
       await groupIncr(groupId, +1); // acquire a group hold
       try {
@@ -701,12 +721,83 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     }
     return true;
   };
+  /* ---- holds and removal by tag (queues that support them) ---- */
+  /** The registry's queues that have `method`; throws when none does. */
+  const queuesWith = <M extends 'hold' | 'release' | 'holds' | 'remove'>(method: M): (Queue & Required<Pick<Queue, M>>)[] => {
+    const found = distinctQueues().filter((q): q is Queue & Required<Pick<Queue, M>> => typeof q[method] === 'function');
+    if (!found.length) {throw new Error(`no queue of this work system supports "${method}"`);}
+    return found;
+  };
+  const holdTag = async (tag: string, info?: unknown): Promise<void> => {
+    await Promise.all(queuesWith('hold').map((q) => port(() => Promise.resolve(q.hold(tag, info)))));
+  };
+  const releaseTag = async (tag: string): Promise<void> => {
+    await Promise.all(queuesWith('release').map((q) => port(() => Promise.resolve(q.release(tag)))));
+    notify({ kind: 'wake' }); // idle workers poll at once (a lost message only costs a poll interval)
+  };
+  const heldTags = async (): Promise<QueueHold[]> => {
+    const lists = await Promise.all(queuesWith('holds').map((q) => Promise.resolve(q.holds())));
+    const byTag = new Map<string, QueueHold>();
+    for (const h of lists.flat()) {
+      if (!byTag.has(h.tag)) {byTag.set(h.tag, h);}
+    }
+    return [...byTag.values()].sort((a, b) => (a.tag < b.tag ? -1 : 1));
+  };
+  /**
+   * End the life behind a body removed from its queue as `'cancelled'`. Resolves `false` when there was nothing to
+   * end: an unreadable body, a superseded delivery, or a life that had already finished. A failure puts the item back
+   * (flagged as cancelled, so a worker that pops it ends it) and rethrows.
+   */
+  const cancelRemoved = async (body: string, request: CancelRequest): Promise<boolean> => {
+    let env: Envelope;
+    try {
+      env = JSON.parse(body) as Envelope;
+    } catch {
+      return false;
+    }
+    try {
+      if ((await deliveryGuard({ body, handle: null, attempt: 2 }, env)) === 'stale') {return false;}
+      if ((await Promise.resolve(store.get(endKey(env)))) !== undefined) {return false;}
+      await port(() => Promise.resolve(store.setIfNotExists(cancelKey(env.id), JSON.stringify(request), RESULT_TTL)));
+      notify({ kind: 'cancel', id: env.id, reason: request.reason }); // a delivery of this life leased elsewhere aborts
+      hearCancel(env.id, request);
+      await cancelItem(null, env, null, request);
+      return true;
+    } catch (err) {
+      try {
+        await pushEnvelope(env, Math.max(0, env.startAt - now()));
+      } catch (e) {
+        report(e, 'queue');
+      }
+      throw err;
+    }
+  };
+  /** {@link WorkSystem.cancelQueued}. */
+  const cancelQueued = async (filter: Omit<QueueRemoveFilter, 'limit'>, reason?: string): Promise<number> => {
+    assertRemoveFilter(filter);
+    const request: CancelRequest = reason === undefined ? {} : { reason };
+    let cancelled = 0;
+    for (const q of queuesWith('remove')) {
+      for (;;) {
+        const bodies = await Promise.resolve(q.remove({ tags: filter.tags, anyTag: filter.anyTag, limit: CANCEL_BATCH }));
+        const ended = await Promise.allSettled(bodies.map((body) => cancelRemoved(body, request)));
+        for (const r of ended) {
+          if (r.status === 'rejected') {throw r.reason;}
+          if (r.value) {cancelled += 1;}
+        }
+        if (bodies.length < CANCEL_BATCH) {break;}
+      }
+    }
+    return cancelled;
+  };
+
   let unsubscribeCancels: (() => void) | null = null;
   const listenForCancels = (): void => {
     unsubscribeCancels ??= pubsub.subscribe((m) => {
       try {
         const e = JSON.parse(m) as { kind?: string; id?: unknown; reason?: unknown };
         if (e.kind === 'cancel' && typeof e.id === 'string') {hearCancel(e.id, typeof e.reason === 'string' ? { reason: e.reason } : {});}
+        else if (e.kind === 'wake') {napper.wake();} // held work was released
       } catch {
         /* ignore foreign messages */
       }
@@ -931,11 +1022,11 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     }
     for (const item of d.items) {
       if (isWR(item)) {applyNode(item, env, pending, assignDeps);}
-      else {pending.push(submitWork(item, env.groupId, d.options, { parent: env.id, dependents: item.type === DEPENDENCY_TYPE ? undefined : assignDeps }));}
+      else {pending.push(submitWork(item, env.groupId, d.options, { parent: env.id, dependents: item.type === DEPENDENCY_TYPE ? undefined : assignDeps, tags: env.tags }));}
     }
     for (const chain of d.chains) {
       const dep = dependency({ on: workIdsOf(chain.on), queue: chain.queue as Work[], config: chain.condition });
-      pending.push(submitWork(dep, env.groupId, chain.options, { parent: env.id }));
+      pending.push(submitWork(dep, env.groupId, chain.options, { parent: env.id, tags: env.tags }));
     }
   };
 
@@ -1426,6 +1517,10 @@ export function createWork<const Defs extends readonly AnyWorkBuilder[]>(opts: W
     enqueue: enqueueImpl as unknown as WorkSystem<Defs>['enqueue'], // internal cast: one impl behind the two typed overloads
     schedule,
     cancel: cancelWork,
+    cancelQueued,
+    hold: holdTag,
+    release: releaseTag,
+    holds: heldTags,
     start,
     stop,
     list: () => Promise.resolve([...allStates.values()]),

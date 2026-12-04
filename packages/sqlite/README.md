@@ -10,7 +10,7 @@ SQLite backends for ayepi on one database file, through a
   store running rate's own algorithms (weighted costs included) on rows, shared by every process using the file.
 
 ```sh
-pnpm add @ayepi/sqlite better-sqlite3 zod
+pnpm add @ayepi/sqlite @ayepi/work better-sqlite3 zod
 ```
 
 ```ts

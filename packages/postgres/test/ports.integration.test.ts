@@ -153,7 +153,7 @@ describe('postgresQueue on a real server', () => {
     const all = Array.from({ length: 6 }, () => postgresQueue(replica(2), { prefix }));
     await Promise.all(all.map((q) => q.ready));
     const p = replica(1);
-    expect((await p.query(`SELECT component, version FROM ${prefix}migrations`)).rows).toEqual([{ component: 'queue', version: 1 }]);
+    expect((await p.query(`SELECT component, version FROM ${prefix}migrations`)).rows).toEqual([{ component: 'queue', version: 2 }]);
   });
 });
 
@@ -300,5 +300,65 @@ describe('postgresRateStore on a real server', () => {
     expect(results.filter((r) => r.allowed)).toHaveLength(25);
     await stores[0]!.reset('user');
     expect((await stores[1]!.consume('user', rule, now, 1)).allowed).toBe(true);
+  });
+});
+
+describe('postgresQueue holds and removal on a real server', () => {
+  it('poppers and removers race without sharing an item, and held items stay put', async () => {
+    const prefix = fresh();
+    const queues = Array.from({ length: 4 }, () => postgresQueue(replica(), { prefix }));
+    await Promise.all(queues.map((q) => q.ready));
+    await queues[0]!.hold('paused');
+    const total = 600;
+    await Promise.all(Array.from({ length: total }, (_v, i) => queues[i % 4]!.push(`item-${i}`, { tags: i % 3 === 0 ? ['paused'] : ['job'], priority: i % 5 })));
+    const leased: string[] = [];
+    const removed: string[] = [];
+    await Promise.all([
+      ...Array.from({ length: 8 }, async (_v, w) => {
+        for (;;) {
+          const got = await queues[w % 4]!.pop(7, 30_000);
+          if (got.length === 0) {break;}
+          leased.push(...got.map((p) => p.body));
+        }
+      }),
+      ...Array.from({ length: 4 }, async (_v, w) => {
+        for (;;) {
+          const got = await queues[w % 4]!.remove({ tags: ['job'], limit: 5 });
+          if (got.length === 0) {break;}
+          removed.push(...got);
+        }
+      }),
+    ]);
+    const taken = [...leased, ...removed];
+    expect(new Set(taken).size).toBe(taken.length);
+    expect(taken.length).toBe(400);
+    expect(await queues[0]!.count({ tags: ['paused'], leased: false })).toBe(200);
+  });
+
+  it('leasing and tag queries use the indexes', async () => {
+    const prefix = fresh();
+    const pool = replica();
+    const q = postgresQueue(pool, { prefix });
+    await q.ready;
+    await pool.query(`INSERT INTO ${prefix}queue (name, body, visible_at, created_at, priority, tags)
+      SELECT 'default', 'b' || i, 0, 0, i % 5, ARRAY['type:' || (i % 50)] FROM generate_series(1, 50000) AS i`);
+    await pool.query(`ANALYZE ${prefix}queue`);
+    const plan = async (sql: string): Promise<string> => (await pool.query(`EXPLAIN ${sql}`)).rows.map((r) => (r as { 'QUERY PLAN': string })['QUERY PLAN']).join('\n');
+    expect(await plan(`SELECT id FROM ${prefix}queue WHERE name = 'default' AND lease_token IS NULL AND visible_at <= 1
+      ORDER BY priority DESC, visible_at, id LIMIT 10`)).toContain(`${prefix}queue_ready_p`);
+    expect(await plan(`SELECT count(*) FROM ${prefix}queue WHERE tags @> ARRAY['type:7']`)).toContain(`${prefix}queue_tags`);
+    /* the cost of stepping over held items ahead of the eligible ones */
+    const timePop = async (): Promise<number> => {
+      const start = performance.now();
+      for (let i = 0; i < 20; i++) {await q.pop(1, 30_000);}
+      return (performance.now() - start) / 20;
+    };
+    const open = await timePop();
+    /* worst case: every backlogged item held, and the eligible ones queued behind all of them */
+    for (let i = 0; i < 50; i++) {await q.hold(`type:${i}`);}
+    for (let i = 0; i < 20; i++) {await q.push(`eligible-${i}`);}
+    const behind = await timePop();
+    console.log(`pop: ${open.toFixed(2)}ms with no holds, ${behind.toFixed(2)}ms behind 50k held items`);
+    expect(await q.count({ leased: true })).toBe(40);
   });
 });

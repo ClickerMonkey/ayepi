@@ -17,7 +17,7 @@
 
 import { genId, type Clock, type LogWith } from './internal';
 import type { JsonCodec } from './json';
-import type { Backend, Queue } from './ports';
+import type { Backend, Queue, QueueHold, QueueRemoveFilter } from './ports';
 import type { Metrics, StatValue } from '@ayepi/core/stats';
 import type { Doer } from '@ayepi/core/doer';
 import type { RetryOptions } from '@ayepi/core/retry';
@@ -141,6 +141,11 @@ export interface WorkInstanceOptions {
   /** Fairness group label — consumed by `balancedDoer`. */
   readonly group?: string;
   /**
+   * Queue tags (`run:42`, `tenant:acme`) for holding, counting and cancelling work on a queue that
+   * supports them. Everything this item queues inherits them (retries keep them too).
+   */
+  readonly tags?: readonly string[];
+  /**
    * Absolute time (epoch ms) by which the item must have **started and finished**. Past it, the item
    * is no longer retried — it goes terminal and an `'expired'` event fires. Wins over {@link timeout}.
    */
@@ -197,6 +202,8 @@ export interface WorkOptions<I> {
   readonly priority?: number;
   /** Default fairness group for this type. */
   readonly group?: string;
+  /** Queue tags every item of this type carries (not inherited by what it queues); see {@link WorkInstanceOptions.tags}. */
+  readonly tags?: readonly string[];
   /** Dedicated doer for this type (defaults to the work system's doer) — caps this type's concurrency. */
   readonly doer?: Doer;
   /**
@@ -468,10 +475,24 @@ export interface ScheduleConfig {
 
 /* ---- work-system options ---- */
 
+/** What {@link WorkSystemOptions.tags} is told about an item being pushed. */
+export interface WorkTagInfo {
+  readonly id: string;
+  readonly type: string;
+  readonly groupId: string;
+  /** The id of the work that queued it (undefined at the top level). */
+  readonly parent?: string;
+}
+
 /** Options for `createWork`. Every field has a sensible default; `createWork()` works zero-config. */
 export interface WorkSystemOptions {
   /** The durable queue port (default: bundled {@link memoryQueue}). */
   readonly queue?: Backend['queue'];
+  /**
+   * Queue tags for every item, added at each push — e.g. `({ type, groupId }) => [`type:${type}`, `group:${groupId}`]`.
+   * Adds to the type's and the instance's tags. Must be a pure function of its input.
+   */
+  readonly tags?: (info: WorkTagInfo) => readonly string[];
   /** The cross-instance pub/sub port (default: bundled {@link memoryPubSub}). */
   readonly pubsub?: Backend['pubsub'];
   /** The key/value store port (default: bundled {@link memoryStore}). */
@@ -604,6 +625,22 @@ export interface WorkSystem<Defs extends readonly AnyWorkBuilder[]> {
   enqueue<K extends RegistryNames<Defs>>(name: K, input: InputForName<Defs, K>, options?: WorkInstanceOptions): WorkHandle<SelfForName<Defs, K>, GroupForName<Defs, K>>;
   /** Register a recurring schedule; returns a cancel function. */
   schedule(config: ScheduleConfig): () => void;
+  /**
+   * Pause queued work carrying `tag` on every queue that supports holds: it stays queued, spends no attempt and runs
+   * once released. Running items finish; `skipQueue` first runs never touch a queue. Rejects when no queue supports it
+   * (a queue without holds, such as SQS, keeps delivering).
+   */
+  hold(tag: string, info?: unknown): Promise<void>;
+  /** Release a held tag and wake idle workers. */
+  release(tag: string): Promise<void>;
+  /** The held tags across the system's queues. */
+  holds(): Promise<QueueHold[]>;
+  /**
+   * Cancel every **queued** item matching the tag filter: each is removed from its queue and ends `'cancelled'` (its
+   * `.result()` rejects and its group settles), exactly as {@link cancel} does for one. Items a worker holds are left
+   * to run — cancel those by id. Resolves to the number cancelled; rejects when no queue supports removal.
+   */
+  cancelQueued(filter: Omit<QueueRemoveFilter, 'limit'>, reason?: string): Promise<number>;
   /**
    * Cancel a work item, anywhere in the fleet. A queued (or retry-waiting, or delayed) item ends `'cancelled'` at
    * once and never runs; a running item's {@link WorkContext.signal} aborts and, when its handler returns or throws,

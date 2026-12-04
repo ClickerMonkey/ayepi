@@ -195,6 +195,6 @@ describe('postgresQueue', () => {
     await again.ready;
     expect(await again.size()).toBe(1);
     const { rows } = await pool.query(`SELECT component, version FROM ${prefix}migrations`);
-    expect(rows).toEqual([{ component: 'queue', version: 1 }]);
+    expect(rows).toEqual([{ component: 'queue', version: 2 }]);
   });
 });

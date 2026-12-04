@@ -15,7 +15,7 @@ tables and every ayepi port can share the file; any number of processes may open
 
 | Export | Port | Tables |
 |---|---|---|
-| `sqliteQueue(db, opts?)` | `@ayepi/work` `Queue` (leased, at-least-once, dead letters) | `<prefix>queue`, `<prefix>queue_dead` |
+| `sqliteQueue(db, opts?)` | `@ayepi/work` `Queue` (leased, at-least-once, priority, tags, holds, dead letters) | `<prefix>queue`, `<prefix>queue_hold`, `<prefix>queue_dead` |
 | `sqliteStore(db, opts?)` | `@ayepi/work` `Store` (TTL, atomic `setIfNotExists`, atomic `increment`) | `<prefix>kv` |
 | `sqlitePubSub(db, opts?)` | `@ayepi/work` `PubSub` (in-process at once, other processes by polling) | `<prefix>pubsub` |
 | `sqliteBackend(db, opts?)` | all three work ports, to spread into `createWork` | the above |
@@ -25,8 +25,8 @@ The rate store is a separate entry, `@ayepi/sqlite/rate`, so the main entry neve
 optional peer).
 
 ```sh
-pnpm add @ayepi/sqlite better-sqlite3 zod
-# plus @ayepi/work and/or @ayepi/rate, for the ports you use
+pnpm add @ayepi/sqlite @ayepi/work better-sqlite3 zod
+# plus @ayepi/rate for the rate store
 ```
 
 ```ts
@@ -73,8 +73,8 @@ Options every store takes (`SqliteOptions`):
 | `prefix` | `'ayepi_'` | Prefix of every table the store creates. Letters, digits and `_`, not starting with a digit (`Prefix`, a zod schema, checks it; anything else throws). |
 | `now` | `Date.now` | Clock, for tests (`sqliteRateStore` uses the `now` each hit passes instead). |
 
-Tables and indexes are created on construction (`CREATE … IF NOT EXISTS`), so constructing a store is
-the migration.
+Tables and indexes are created on construction (`CREATE … IF NOT EXISTS`, and any column a queue table lacks is
+added), so constructing a store is the migration.
 
 `atomic(db, fn)` runs `fn` in `BEGIN IMMEDIATE … COMMIT` (or a savepoint when `db.inTransaction`), and
 rolls back if it throws. `sqliteRateStore` uses it for each hit.
@@ -85,24 +85,31 @@ rolls back if it throws. `sqliteRateStore` uses it for each hit.
 function sqliteQueue(db: SqliteDatabase, opts?: SqliteQueueOptions): SqliteQueue
 
 interface SqliteQueueOptions extends SqliteOptions {
-  readonly name?: string   // which queue in the shared table (default 'default')
+  readonly name?: string        // which queue in the shared table (default 'default')
+  readonly priority?: boolean   // lease higher PushOptions.priority first (default true); false = oldest first
+  readonly classify?: (body: string) => readonly string[]  // tags derived at push, added to PushOptions.tags
 }
 
-interface SqliteQueue extends Queue {   // every operation is synchronous
+interface SqliteQueue extends Queue, QueueHolds, QueueQueries {   // every operation is synchronous
+  reclassify(batch?: number): number    // classify items with no tags recorded (default 500)
   size(): number                        // items in this queue, leased or not
   dead(limit?: number): SqliteDeadLetter[]   // { body, error, at }, oldest first (default 100)
 }
 ```
 
-- `push(body, { delay?, dedupeKey? })` — visible after `delay`. A `dedupeKey` collapses pushes while the
+- `push(body, { delay?, dedupeKey?, priority?, tags? })` — visible after `delay`. A `dedupeKey` collapses pushes while the
   first is still in the queue (a unique index); afterwards the key is free again.
 - `pop(max, visibility)` — first **reclaims** items whose lease lapsed (`attempt + 1`: a dead worker's item is
-  redelivered), then leases up to `max` visible items, oldest first, in one `UPDATE … RETURNING`, so two
+  redelivered), then leases up to `max` visible items that carry no held tag, highest priority then oldest first, in one `UPDATE … RETURNING`, so two
   workers (in any process) never lease the same item.
 - `heartbeat` / `ack` / `fail(pulled, delay?)` are gated on the lease token: a worker whose lease lapsed
   can't extend, remove or return an item another worker now holds. A handle this queue didn't issue is
   ignored.
 - Give a work type its own queue by name: `defineWork('ingest', h, { queue: sqliteQueue(db, { name: 'bulk' }) })`.
+
+- Priority, tags, holds and queries follow
+  [the work port](./ayepi-work-ports.md#priority-tags-holds-and-queries). Tags are a JSON column matched by scanning
+  the queue's rows, which suits the sizes a single SQLite file serves.
 
 ## `sqliteStore`
 

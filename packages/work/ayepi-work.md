@@ -184,6 +184,7 @@ interface WorkOptions<I> {
   readonly retry?: RetryOptions                          // default retry policy for this type
   readonly priority?: number                             // default scheduling priority
   readonly group?: string                                // default fairness group
+  readonly tags?: readonly string[]                      // queue tags for every item of this type (not inherited)
   readonly doer?: Doer                                   // dedicated doer (else the system's doer) — caps this type's concurrency
   readonly queue?: Queue                                 // dedicated queue (else the system's queue) — isolates this type's load
   readonly options?: (input: I) => WorkInstanceOptions   // compute per-instance options from input
@@ -305,6 +306,10 @@ interface WorkSystem<Defs extends readonly AnyWorkBuilder[]> {
   enqueue<K extends RegistryNames<Defs>>(name: K, input: InputForName<Defs, K>, options?: WorkInstanceOptions): WorkHandle<SelfForName<Defs, K>, GroupForName<Defs, K>>
   schedule(config: ScheduleConfig): () => void  // returns a cancel fn; see deps-schedule doc
   cancel(id: string, reason?: string): Promise<boolean>  // cancel an item fleet-wide; see "Cancellation"
+  cancelQueued(filter: { tags?, anyTag? }, reason?): Promise<number>  // cancel queued items by tag
+  hold(tag: string, info?: unknown): Promise<void>       // pause queued work carrying tag
+  release(tag: string): Promise<void>                    // release it and wake idle workers
+  holds(): Promise<QueueHold[]>                          // held tags across the system's queues
   start(): void                                  // start worker + scheduler loops (idempotent)
   stop(): Promise<void>                          // stop loops, flush in-flight (idempotent)
   list(): Promise<WorkState[]>                   // snapshot of known states (best-effort)
@@ -392,8 +397,9 @@ interface WorkInstanceOptions {
   readonly delay?: number        // sets startAt = queueAt + delay
   readonly runAt?: number        // absolute start (epoch ms) — alternative to delay, wins over it
   readonly retry?: RetryOptions  // retry policy override for this item
-  readonly priority?: number     // higher runs first (consumed by the doer)
+  readonly priority?: number     // higher runs first (queue lease order, then the doer)
   readonly group?: string        // fairness group label (consumed by balancedDoer)
+  readonly tags?: readonly string[] // queue tags, inherited by everything this item queues
   readonly deadline?: number     // epoch ms by which it must start+finish, else terminal (no retry)
   readonly timeout?: number      // relative deadline (ms from enqueue) — deadline = queueAt + timeout
   readonly skipQueue?: boolean    // run the first attempt in-process (no queue hop)
@@ -411,6 +417,11 @@ on backends that cap a single delay (e.g. SQS's 15-min `DelaySeconds`): the engi
 an item that arrives early until its `startAt`. See
 [Deferral & scheduling](#deferral--scheduling) below and the
 [ports doc](./ayepi-work-ports.md#early-arrival-re-defer-far-future-scheduling).
+
+**Priority** orders both the queue (where it supports it: memory, Postgres, SQLite) and the doer. **Tags** from
+`options(input)` and queue time are combined, and everything the item queues (children, dependency gates,
+`.next` works, retries) inherits them. `WorkOptions.tags` and `createWork({ tags })` add tags to an item without
+passing them on.
 
 **Resolution precedence** (last wins), per the engine's `resolveOptions`:
 `queue-time options` > `type options(input)` > `type constants` > defaults. For `retry`
@@ -801,6 +812,34 @@ cancel them by id if they should stop too.
 **Every item ends exactly once.** Each terminal outcome (success, dead-letter, expiry, cancel) claims the
 item's end in the store (`Store.setIfNotExists`) before it records anything, so a cancel that races a
 finishing run, or a redelivered item that runs twice, settles the group once and keeps the first outcome.
+
+## Holding and cancelling queued work by tag
+
+On queues with [holds and queries](./ayepi-work-ports.md#priority-tags-holds-and-queries) (memory, Postgres,
+SQLite):
+
+```ts
+const w = createWork({
+  ...postgresBackend(pool),
+  work: [ingest] as const,
+  tags: ({ type, groupId }) => [`type:${type}`, `group:${groupId}`],  // every item
+})
+w.enqueue(ingest({ file }), { tags: ['job:42'] })        // this item and everything it queues
+
+await w.hold('type:ingest', { why: 'provider outage' })   // paused: stays queued, spends no attempt
+await w.release('type:ingest')                            // runs again; idle workers wake at once
+await w.cancelQueued({ tags: ['job:42'] }, 'job deleted') // number cancelled
+await w.backend.queue.countBy?.('type:')                  // { 'type:ingest': 120 }
+```
+
+- `hold`/`release`/`holds`/`cancelQueued` act on every queue of the system that supports them (default and
+  per-type) and reject when none does. A queue without holds (SQS) keeps delivering.
+- A held item waits untouched; its `deadline` still counts and is checked when it is next leased. A `skipQueue`
+  first run never touches a queue, so holds don't stop it.
+- `cancelQueued` ends each removed item exactly as `cancel` does (state, `'cancelled'` event, rejected
+  `.result()`, group settled). Items a worker holds are left to run: `cancel` them by id. If ending an item fails,
+  it is put back flagged as cancelled and the call rejects. A process that dies between removing a batch and
+  ending it leaves those items' groups open until their keys expire.
 
 ## Lifecycle events & affinity
 

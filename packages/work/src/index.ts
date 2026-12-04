@@ -42,6 +42,7 @@ export { RetryAbort } from '@ayepi/core/retry';
 export type {
   WorkSystem,
   WorkSystemOptions,
+  WorkTagInfo,
   Work,
   WorkResult,
   GroupItem,
@@ -94,7 +95,9 @@ export { adaptiveDelay } from './adaptive';
 export type { AdaptiveDelay, AdaptiveDelayOptions } from './adaptive';
 
 /* ---- ports ---- */
-export type { Queue, PubSub, Store, Backend, PulledWork, PushOptions } from './ports';
+export type { Queue, PubSub, Store, Backend, PulledWork, PushOptions, QueueHold, QueueHolds, QueueQueries, QueueFilter, QueueRemoveFilter, QueueListOptions, QueuedItem } from './ports';
+export { mergeTags, queuePriority, assertRemoveFilter, DEFAULT_LIST_LIMIT } from './tags';
+export type { QueueClassifier } from './tags';
 
 /* ---- JSON codec ---- */
 export { defaultCodec } from './json';

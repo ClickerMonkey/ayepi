@@ -12,7 +12,7 @@ Postgres backends for ayepi, through a [node-postgres](https://node-postgres.com
 Every store creates and migrates its own tables (under a prefix, default `ayepi_`) on construction.
 
 ```sh
-pnpm add @ayepi/postgres pg zod
+pnpm add @ayepi/postgres @ayepi/work pg zod
 ```
 
 ```ts
@@ -24,6 +24,18 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL })
 const backend = postgresBackend(pool)
 await backend.ready
 const work = createWork({ work: [send] as const, ...backend })
+```
+
+## Priority, tags and holds
+
+`postgresQueue` leases higher priority first and tags items (from the engine, or its own `classify`). Held tags
+pause work without spending attempts, and items can be counted, listed and removed by tag:
+
+```ts
+await work.hold('job:42')                      // stays queued
+await work.release('job:42')
+await work.cancelQueued({ tags: ['job:42'] })  // queued items end 'cancelled'
+await backend.queue.countBy('type:')           // { 'type:ingest': 120 }
 ```
 
 ## For AI coding agents

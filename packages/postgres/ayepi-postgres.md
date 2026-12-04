@@ -16,7 +16,7 @@ other service for its queues, claims, counters, wake-ups and rate limits.
 
 | Export | Port | Tables |
 |---|---|---|
-| `postgresQueue(pool, opts?)` | `@ayepi/work` `Queue` (`FOR UPDATE SKIP LOCKED` leases, at-least-once, dead letters) | `<prefix>queue`, `<prefix>queue_dead` |
+| `postgresQueue(pool, opts?)` | `@ayepi/work` `Queue` (`FOR UPDATE SKIP LOCKED` leases, at-least-once, priority, tags, holds, dead letters) | `<prefix>queue`, `<prefix>queue_hold`, `<prefix>queue_dead` |
 | `postgresStore(pool, opts?)` | `@ayepi/work` `Store` (TTL, atomic `setIfNotExists`, atomic `increment`) | `<prefix>kv` |
 | `postgresPubSub(pool, opts?)` | `@ayepi/work` `PubSub` (`LISTEN`/`NOTIFY`, polling fallback) | `<prefix>pubsub` |
 | `postgresBackend(pool, opts?)` | all three work ports, to spread into `createWork` | the above |
@@ -26,8 +26,8 @@ Every store also keeps `<prefix>migrations` (see [Schema and migrations](#schema
 is a separate entry, `@ayepi/postgres/rate`, so the main entry never loads `@ayepi/rate` (an optional peer).
 
 ```sh
-pnpm add @ayepi/postgres pg zod
-# plus @ayepi/work and/or @ayepi/rate, for the ports you use
+pnpm add @ayepi/postgres @ayepi/work pg zod
+# plus @ayepi/rate for the rate store
 ```
 
 ```ts
@@ -91,7 +91,8 @@ Options every store takes (`PostgresOptions`):
 
 Each store migrates its own tables on construction: one transaction that takes an advisory lock
 (`pg_advisory_xact_lock` on the prefix), creates `<prefix>migrations` (`component`, `version`), runs every step
-the database has not run yet and records the version. Replicas starting together migrate once; a failed migration
+the database has not run yet and records the version (a step that adds an index to a large table holds its lock
+while it builds). Replicas starting together migrate once; a failed migration
 rolls back entirely. `store.ready` settles when the migration is done (and rejects with its error); every
 operation awaits it, so awaiting `ready` yourself only surfaces a failure at startup instead of on first use.
 `postgresBackend(...).ready` waits for all three.
@@ -106,39 +107,45 @@ closes the connection (which rolls the transaction back) and rethrows.
 function postgresQueue(pool: PgPool, opts?: PostgresQueueOptions): PostgresQueue
 
 interface PostgresQueueOptions extends PostgresOptions {
-  readonly name?: string   // which queue in the shared table (default 'default')
+  readonly name?: string        // which queue in the shared table (default 'default')
+  readonly priority?: boolean   // lease higher PushOptions.priority first (default true); false = oldest first
+  readonly classify?: (body: string) => readonly string[]  // tags derived at push, added to PushOptions.tags
 }
 
-interface PostgresQueue extends Queue {   // every operation returns a promise
+interface PostgresQueue extends Queue, QueueHolds, QueueQueries {   // every operation returns a promise
   readonly ready: Promise<void>
+  reclassify(batch?: number): Promise<number>           // classify items with no tags recorded (default 500)
   size(): Promise<number>                               // items in this queue, leased or not
   dead(limit?: number): Promise<PostgresDeadLetter[]>   // { body, error, at }, oldest first (default 100)
 }
 ```
 
-One row per item: `visible_at` (epoch ms), `lease_token`, `attempt` (receives so far), `dedupe_key`. An item is
+One row per item: `visible_at` (epoch ms), `lease_token`, `attempt` (receives so far), `dedupe_key`, `priority`
+(`double precision`), `tags` (`text[]`, `NULL` when nothing classified the item). An item is
 visible when `visible_at` has passed. Leasing moves `visible_at` to the lease deadline, so a lapsed lease is an
-item with a token whose `visible_at` has passed. Two partial indexes on `(name, visible_at, id)` — one for leased
-rows, one for unleased rows — serve the lease statement without a sort or a table scan (`<clock>` is the statement's
+item with a token whose `visible_at` has passed. Two partial indexes on `(name, priority DESC, visible_at, id)` —
+one for leased rows, one for unleased rows — serve the lease statement without a sort or a table scan (`<clock>` is the statement's
 time, see `now` above):
 
 ```sql
 WITH reclaim AS MATERIALIZED (            -- lapsed leases: redelivered first
-  SELECT id FROM <prefix>queue WHERE name = $2 AND lease_token IS NOT NULL AND visible_at <= <clock>
-  ORDER BY visible_at, id LIMIT $3 FOR UPDATE SKIP LOCKED),
+  SELECT id FROM <prefix>queue WHERE name = $2 AND lease_token IS NOT NULL AND visible_at <= <clock> AND <not held>
+  ORDER BY priority DESC, visible_at, id LIMIT $3 FOR UPDATE SKIP LOCKED),
 ready AS MATERIALIZED (                   -- then fresh or failed-back items, for the rest of the batch
-  SELECT id FROM <prefix>queue WHERE name = $2 AND lease_token IS NULL AND visible_at <= <clock>
-  ORDER BY visible_at, id LIMIT greatest($3 - (SELECT count(*) FROM reclaim), 0) FOR UPDATE SKIP LOCKED)
+  SELECT id FROM <prefix>queue WHERE name = $2 AND lease_token IS NULL AND visible_at <= <clock> AND <not held>
+  ORDER BY priority DESC, visible_at, id LIMIT greatest($3 - (SELECT count(*) FROM reclaim), 0) FOR UPDATE SKIP LOCKED)
 UPDATE <prefix>queue AS q SET lease_token = $4, visible_at = <clock> + visibility, attempt = q.attempt + 1
 WHERE q.id = ANY(ARRAY(SELECT id FROM reclaim UNION ALL SELECT id FROM ready))
-RETURNING q.id, q.body, q.attempt
+RETURNING q.id, q.body, q.attempt, q.priority, q.visible_at
+-- <not held>: NOT coalesce(tags && (SELECT array_agg(tag) FROM <prefix>queue_hold WHERE name = $2), false)
 ```
 
-- `push(body, { delay?, dedupeKey? })` — visible after `delay`. A non-empty `dedupeKey` collapses pushes while the
+- `push(body, { delay?, dedupeKey?, priority?, tags? })` — visible after `delay`. A non-empty `dedupeKey` collapses pushes while the
   first is in the queue (a partial unique index on `(name, dedupe_key)`); once it is acked the key is free.
 - `pop(max, visibility)` — the statement above. As the port contract asks, items whose lease lapsed are
-  **reclaimed before** fresh ones are leased (each group oldest deadline first); concurrent workers in any replica
-  skip each other's locked rows, so no item is leased twice and nobody waits. Results are returned in id order.
+  **reclaimed before** fresh ones are leased (each group highest priority, then oldest deadline first); held items
+  are passed over; concurrent workers in any replica skip each other's locked rows, so no item is leased twice and
+  nobody waits. Results are returned by priority, then id.
   `attempt` is the receive count: `1` on the first receive, `+1` on every redelivery and every receive after a
   `fail`, which is what the engine's [retry handoff](./ayepi-work-ports.md#retry--reschedule-handoff) live-delivery
   guard relies on.
@@ -155,6 +162,30 @@ RETURNING q.id, q.body, q.attempt
   tolerate duplicates.
 - Give a work type its own queue by name: `defineWork('ingest', h, { queue: postgresQueue(pool, { name: 'bulk' }) })`.
   Named queues share the tables and never see each other's items.
+
+### Priority, tags, holds and queries
+
+The contract is the work port's
+([priority, tags, holds and queries](./ayepi-work-ports.md#priority-tags-holds-and-queries)); through the engine,
+use [`hold`/`release`/`cancelQueued`](./ayepi-work.md#holding-and-cancelling-queued-work-by-tag).
+
+```ts
+const queue = postgresQueue(pool, {
+  classify: (body) => { const e = JSON.parse(body); return [`type:${e.type}`] },  // the engine envelope
+})
+await queue.hold('tenant:acme', { reason: 'spend cap' })
+await queue.countBy('type:')                                  // { 'type:ingest': 120 }
+await queue.list({ tags: ['run:7'], leased: false })          // { id, tags, priority, attempt, leased, visibleAt }
+```
+
+- Tags are indexed with GIN, which serves `count`, `list` and `remove` by tag. `countBy` reads every item of the queue.
+- Holds live in `<prefix>queue_hold`, keyed by queue name and tag. A hold is checked inside the lease statement, so
+  a pop walks past the held items ahead of the eligible ones: about 1 ms per thousand held rows on a local server
+  (50 ms behind 50,000). Higher-priority eligible work is found before it reaches lower-priority held rows. To drop
+  a large backlog for good, remove it instead of holding it.
+- Items delayed into the future are walked the same way when their priority is above the eligible work's.
+- `remove` takes `FOR UPDATE SKIP LOCKED`, so it never waits on a worker or another remover.
+- `reclassify` is for items pushed with neither a classifier nor tags: call it until it resolves `0`.
 
 ## `postgresStore`
 
@@ -238,7 +269,7 @@ interface PostgresPubSub extends PubSub {
 
 ```ts
 function postgresBackend(pool: PgPool, opts?: PostgresBackendOptions): PostgresBackend
-// opts: { prefix?, now?, queue?: { name? }, store?: { sweepEvery?, onError? }, pubsub?: { listen?, poll?, retention?, maxBackoff?, onError? } }
+// opts: { prefix?, now?, queue?: { name?, priority?, classify? }, store?: { sweepEvery?, onError? }, pubsub?: { listen?, poll?, retention?, maxBackoff?, onError? } }
 // → { queue: PostgresQueue; store: PostgresStore; pubsub: PostgresPubSub; ready: Promise<void> }
 ```
 
@@ -282,8 +313,8 @@ const perModel = rateLimitedDoer({ limit: 60, window: 60_000, store: postgresRat
 - **At-least-once.** A worker that dies mid-item leaves the row leased; after the visibility timeout any replica
   receives it again with `attempt + 1`. The work engine's handoff and live-delivery guard turn that into one run.
   A dead letter followed by a failed ack is dead-lettered again on redelivery (see `deadLetter` above).
-- **Ordering:** lapsed leases first, then visible items oldest deadline first, per queue; not FIFO under
-  concurrency.
+- **Ordering:** lapsed leases first, then visible items, each highest priority then oldest deadline first, per
+  queue; not FIFO under concurrency. Priority is strict (see the port contract).
 - **Throughput.** Each pop, ack and heartbeat is one indexed statement; a hot queue's rows are short-lived, so
   autovacuum keeps up on a default configuration. A queue with millions of waiting items is better served by SQS.
 - **Pub/sub** is best-effort: see [late commits](#postgrespubsub) for exactly when a message can be missed.

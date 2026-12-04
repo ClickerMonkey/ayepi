@@ -6,6 +6,10 @@
  * {@link memoryStore}); a distributed deployment swaps in Redis/SQS/etc. behind the
  * same interfaces with no engine changes.
  *
+ * A queue may offer more than the required contract: it may order by {@link PushOptions.priority},
+ * record {@link PushOptions.tags}, pause leasing by tag ({@link QueueHolds}) and count, list and
+ * remove items by tag ({@link QueueQueries}). All of it is optional.
+ *
  * All durations are **milliseconds**.
  *
  * - {@link Queue} — the durable work log: push bodies, lease a batch, heartbeat the
@@ -29,6 +33,102 @@ export interface PushOptions {
    * fan-out (dependency payloads, retries). Best-effort; not all backends dedupe.
    */
   readonly dedupeKey?: string;
+  /**
+   * Lease order: a higher priority is leased first, equal priorities oldest first (default 0).
+   * Strict: a steady supply of higher-priority items keeps lower ones waiting. Best-effort; a
+   * backend that cannot order (SQS) ignores it.
+   */
+  readonly priority?: number;
+  /** Labels classifying the item, for {@link QueueHolds} and {@link QueueQueries}. A backend without tags ignores them. */
+  readonly tags?: readonly string[];
+}
+
+/** A tag that is held: no item carrying it is leased until it is released. */
+export interface QueueHold {
+  readonly tag: string;
+  /** Whatever was passed to {@link QueueHolds.hold} (JSON-serializable): why, by whom, until when. */
+  readonly info?: unknown;
+  /** When the tag was first held (epoch ms). */
+  readonly createdAt: number;
+}
+
+/** Which items a query matches. Every given condition must hold; no condition matches every item. */
+export interface QueueFilter {
+  /** Items carrying **all** of these tags (an empty list adds no condition). */
+  readonly tags?: readonly string[];
+  /** Items carrying **at least one** of these tags (an empty list matches nothing). */
+  readonly anyTag?: readonly string[];
+  /** `true`: items under a live lease. `false`: items no worker holds (a lapsed lease counts as not held). */
+  readonly leased?: boolean;
+  /** `true`: unleased items whose delay has passed (held tags or not). `false`: the rest. */
+  readonly visible?: boolean;
+}
+
+/**
+ * Which items {@link QueueQueries.remove} deletes: it never touches an item under a live lease, and
+ * it must name a tag (`tags` non-empty, or `anyTag`).
+ */
+export interface QueueRemoveFilter {
+  readonly tags?: readonly string[];
+  readonly anyTag?: readonly string[];
+  /** Remove at most this many, oldest first (default: every match). */
+  readonly limit?: number;
+}
+
+/** Options for {@link QueueQueries.list}. */
+export interface QueueListOptions extends QueueFilter {
+  /** Page size (default 100). */
+  readonly limit?: number;
+  /** Continue after the item with this id (the last one of the previous page). */
+  readonly after?: string;
+  /** Include each item's body (default false). */
+  readonly bodies?: boolean;
+}
+
+/** One item as {@link QueueQueries.list} describes it. */
+export interface QueuedItem {
+  /** The backend's id for the item; ids ascend in push order. */
+  readonly id: string;
+  readonly tags: readonly string[];
+  readonly priority: number;
+  /** Deliveries spent or in progress (0 = never leased). */
+  readonly attempt: number;
+  /** Under a live lease. */
+  readonly leased: boolean;
+  /** When it can next be leased (epoch ms): its delay, or the lease deadline while leased. */
+  readonly visibleAt: number;
+  /** Present with {@link QueueListOptions.bodies}. */
+  readonly body?: string;
+}
+
+/**
+ * Pausing by tag. A held item stays in the queue untouched: it is not leased, spends no attempt and
+ * is delivered once released. Holding only stops new leases (including redelivery of a lapsed one);
+ * an item already leased runs on. Holds belong to one queue.
+ */
+export interface QueueHolds {
+  /** Hold `tag` (holding a held tag replaces its `info`). */
+  hold(tag: string, info?: unknown): void | Promise<void>;
+  /** Release `tag`; a tag that is not held is ignored. */
+  release(tag: string): void | Promise<void>;
+  /** The held tags, by tag. */
+  holds(): QueueHold[] | Promise<QueueHold[]>;
+}
+
+/** Observing and removing queued items by tag. */
+export interface QueueQueries {
+  /** How many items match. */
+  count(filter?: QueueFilter): number | Promise<number>;
+  /** Item counts per tag, for the tags starting with `prefix`: `countBy('type:')` → `{ 'type:ingest': 120 }`. */
+  countBy(prefix: string): Record<string, number> | Promise<Record<string, number>>;
+  /** A page of matching items in id (push) order. */
+  list(options?: QueueListOptions): QueuedItem[] | Promise<QueuedItem[]>;
+  /**
+   * Delete matching unleased items and return their bodies, oldest first. Never waits on, or takes,
+   * an item a worker holds. On a queue the work engine drives, use `WorkSystem.cancelQueued`, which
+   * also settles each removed item.
+   */
+  remove(filter: QueueRemoveFilter): string[] | Promise<string[]>;
 }
 
 /**
@@ -74,6 +174,14 @@ export interface Queue {
    * `queued` in {@link WorkSystemOptions.onBacklog}. Kept cheap (a single count/attribute call).
    */
   size?(): number | Promise<number>;
+  /* optional capabilities: see {@link QueueHolds} and {@link QueueQueries} */
+  hold?(tag: string, info?: unknown): void | Promise<void>;
+  release?(tag: string): void | Promise<void>;
+  holds?(): QueueHold[] | Promise<QueueHold[]>;
+  count?(filter?: QueueFilter): number | Promise<number>;
+  countBy?(prefix: string): Record<string, number> | Promise<Record<string, number>>;
+  list?(options?: QueueListOptions): QueuedItem[] | Promise<QueuedItem[]>;
+  remove?(filter: QueueRemoveFilter): string[] | Promise<string[]>;
 }
 
 /**

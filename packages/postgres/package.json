@@ -57,8 +57,7 @@
     "zod": "^4.6.7"
   },
   "peerDependenciesMeta": {
-    "@ayepi/rate": { "optional": true },
-    "@ayepi/work": { "optional": true }
+    "@ayepi/rate": { "optional": true }
   },
   "devDependencies": {
     "@ayepi/core": "workspace:*",

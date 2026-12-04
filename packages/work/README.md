@@ -82,6 +82,8 @@ const send = defineWork('send', handler, {
 ```
 
 - **`delay`** sets `startAt = queueAt + delay` (recorded on the item).
+- **`priority`** leases higher first on the memory, Postgres and SQLite queues, and orders the doer.
+- **`tags`** label queued work (inherited by what it queues): `w.hold(tag)` pauses it without spending attempts, `w.release(tag)` resumes it, `w.cancelQueued({ tags })` cancels it.
 - **`retry`** — `@ayepi/core`'s [`RetryOptions`](packages/core/src/retry.ts) (`{ attempts, base, factor, max, jitter }`, exponential backoff with jitter; set fleet-wide defaults with `setDefaultRetryOptions`). A retry **re-enters the queue** as a fresh delivery (`attempt + 1`); on exhaustion the item is dead-lettered.
 - **`priority`** / **`group`** feed the doer (below).
 - **`skipQueue`** runs the first attempt in-process (no queue hop) for low latency; a failure still **re-enqueues durably** (`attempt + 1`), so the retry survives a crash and any instance can pick it up.
