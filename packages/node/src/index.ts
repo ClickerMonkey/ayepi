@@ -116,6 +116,23 @@ export function remoteAddress(req: Request): string | undefined {
   return remotes.get(req);
 }
 
+/** Responses made by {@link dropConnection}: the adapter answers them by destroying the socket. */
+const drops = new WeakSet<Response>();
+
+/**
+ * A `Response` that tells this adapter to close the connection without answering: the socket is destroyed and no byte
+ * is written (the client sees the connection reset). For a client that should get nothing more from this server, such
+ * as an address already refused many times over (`rateLimit.server(def, { jail, banned: () => dropConnection() })` in
+ * `@ayepi/rate`). Return it as it is: a copy (`new Response(r.body, r)`) is an ordinary empty response, and so is this
+ * one outside this adapter (another runtime, a test calling `fetch`): status `444`, no body. Behind a proxy, the proxy
+ * is the peer whose connection closes (and it answers its client with an error of its own), so refuse there instead.
+ */
+export function dropConnection(): Response {
+  const res = new Response(null, { status: 444 });
+  drops.add(res);
+  return res;
+}
+
 /** Build a fetch `Request` from a Node `IncomingMessage`, wiring an abort `signal`. */
 function toRequest(req: http.IncomingMessage, signal: AbortSignal): Request {
   const socket = req.socket as http.IncomingMessage['socket'] & { encrypted?: boolean };
@@ -205,7 +222,13 @@ export function createRequestListener(app: FetchHandler): (req: http.IncomingMes
     });
     app
       .fetch(toRequest(req, ac.signal))
-      .then((response) => sendResponse(res, response))
+      .then((response) => {
+        if (drops.has(response)) {
+          req.socket.destroy();
+          return;
+        }
+        return sendResponse(res, response);
+      })
       .catch((err: unknown) => {
         if (!res.headersSent) {
           res.statusCode = 500;

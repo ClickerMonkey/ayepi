@@ -22,7 +22,7 @@
 
 import type { AnyMiddleware, BoundMiddleware, ImplFor, MiddlewareIO, StackCtx, Json } from '@ayepi/core';
 import { memoryStore, rateLimitResponse, rateLimitHeaders, rateLimit as rateLimitDef, hitCost, DEFAULT_ALGORITHM, DEFAULT_PREFIX } from './index';
-import type { Algorithm, RateKeyIO, RateLimitInfo, RateLimitResult, RateLimitRule, RateLimitStore } from './index';
+import type { Algorithm, Jail, RateKeyIO, RateLimitInfo, RateLimitResult, RateLimitRule, RateLimitStore } from './index';
 
 /** The `requires` chain of a middleware def. */
 type ReqOf<M extends AnyMiddleware> = M['__req'];
@@ -112,6 +112,17 @@ export interface RateLimitServerOptions<M extends AnyMiddleware> {
    * not throw — if it does, the throw is ignored.
    */
   readonly onError?: (err: unknown) => void;
+  /**
+   * Escalate repeat offenders (see `jail` in `@ayepi/rate`): every over-limit rejection is a strike against the key,
+   * and a key in jail is refused before the store is consulted, with `retryAfter` set to the rest of its ban. The jail
+   * sees the same prefixed key the store does, so one jail can serve several limits that share a key space.
+   */
+  readonly jail?: Jail;
+  /**
+   * The answer for a key in jail (default: the over-limit response, with `Retry-After` the rest of the ban). Return a
+   * different `Response` to close the connection instead (`dropConnection()` from `@ayepi/node`) or to say more.
+   */
+  readonly banned?: (info: RateLimitInfo, io: KeyIO<M>) => Response;
 }
 
 /** Bind a {@link rateLimit} def to its runtime policy. */
@@ -142,10 +153,24 @@ function rateLimitServer<M extends AnyMiddleware>(def: M, opts: RateLimitServerO
       advertise(skipped);
       return io.next({ ratelimit: skipped });
     }
+    const key = prefix + opts.key(kio);
+    const refuse = (info: RateLimitInfo): Response => rateLimitResponse(info, {
+      status: opts.status,
+      headers: opts.headers,
+      // adapt the middleware's (info, io) message into the response helper's (info) form
+      message: typeof message === 'function' ? (i) => message(i, kio) : message,
+    });
+    if (opts.jail) {
+      const standing = opts.jail.check(key);
+      if (standing.banned) {
+        const info: RateLimitInfo = { limit: rule.limit, remaining: 0, reset: standing.retryAfter, retryAfter: standing.retryAfter };
+        return opts.banned ? opts.banned(info, kio) : refuse(info);
+      }
+    }
     const cost = hitCost(opts.cost !== undefined ? resolve(opts.cost, kio) : undefined); // a bad cost is a bug, not a store outage
     let result: RateLimitResult;
     try {
-      result = await store.consume(prefix + opts.key(kio), rule, Date.now(), cost);
+      result = await store.consume(key, rule, Date.now(), cost);
     } catch (err) {
       try {
         opts.onError?.(err);
@@ -164,12 +189,10 @@ function rateLimitServer<M extends AnyMiddleware>(def: M, opts: RateLimitServerO
       retryAfter: result.retryAfter,
     };
     if (!result.allowed) {
-      return rateLimitResponse(info, {
-        status: opts.status,
-        headers: opts.headers,
-        // adapt the middleware's (info, io) message into the response helper's (info) form
-        message: typeof message === 'function' ? (i) => message(i, kio) : message,
-      });
+      const standing = opts.jail?.strike(key);
+      // the strike that jails the key answers with the ban's length, so the client is told the real wait
+      if (standing?.banned) { return refuse({ ...info, reset: standing.retryAfter, retryAfter: standing.retryAfter }); }
+      return refuse(info);
     }
     advertise(info);
     return io.next({ ratelimit: info });

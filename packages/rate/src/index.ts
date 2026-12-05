@@ -752,3 +752,7 @@ export function memoryStore(opts: MemoryStoreOptions = {}): RateLimitStore {
     },
   };
 }
+
+/* ---- escalation: strikes → bans that grow ---- */
+export { jail } from './jail';
+export type { Jail, JailOptions, JailBan, JailStatus } from './jail';

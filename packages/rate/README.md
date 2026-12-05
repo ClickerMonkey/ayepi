@@ -108,6 +108,24 @@ rateLimitedDoer({ limit: 1000, window: 60_000, groupLimit: 50 })
   .do(() => callModel(req), { group: `${userId}:${modelId}`, groupLimit: 200 }) // per-request override
 ```
 
+## Escalation (`jail`)
+
+A `jail` turns repeated rejections into a ban that grows: `strikes` rejections within `within` ban the key for `ban`
+ms, each further ban is `growth` times longer (up to `maxBan`), and a key that stays clean for `forget` starts over.
+Pass one to the middleware and jailed keys are refused before the store is consulted, with `Retry-After` set to the
+rest of the ban (or answered by your `banned` function, such as `dropConnection()` from `@ayepi/node`):
+
+```ts
+import { jail } from '@ayepi/rate'
+
+rateLimit.server(limit, {
+  key: (io) => clientIp(io.req), limit: 100, window: 60_000,
+  jail: jail({ strikes: 20, within: 60_000, ban: 60_000, growth: 4, maxBan: 3_600_000 }),
+})
+```
+
+It works standalone too: `check(key)` before, `strike(key)` on each rejection.
+
 ## Algorithms
 
 - `fixed-window` (default) — simple counter per window.

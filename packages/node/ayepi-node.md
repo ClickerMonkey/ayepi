@@ -188,6 +188,34 @@ in-process call). Handlers read it from the `req` they receive:
 signIn: ({ req }) => { const from = remoteAddress(req) ?? 'unknown'; … }
 ```
 
+### `dropConnection()`
+
+```ts
+function dropConnection(): Response
+```
+
+A `Response` the adapter answers by destroying the socket: no status line, no byte, the client sees the connection
+reset (and its keep-alive connection is gone with it). For a client that should get nothing more from this server, such
+as an address a rate limit has already refused many times over:
+
+```ts
+import { dropConnection } from '@ayepi/node'
+import { jail } from '@ayepi/rate'
+import { rateLimit } from '@ayepi/rate/server'
+
+rateLimit.server(limit, {
+  key: (io) => remoteAddress(io.req) ?? 'unknown', limit: 100, window: 60_000,
+  jail: jail({ strikes: 20, ban: 60_000 }),
+  banned: () => dropConnection(),   // jailed addresses get their connection closed, not a 429
+})
+```
+
+- The adapter recognizes the exact object `dropConnection()` returned: return it as it is (a copy, such as
+  `new Response(r.body, r)`, is an ordinary empty response).
+- Anywhere else (another runtime, a test calling `app.fetch`) it is an ordinary empty response with status `444`.
+- Behind a reverse proxy the peer is the proxy: dropping closes the proxy's connection and the proxy answers its client
+  with an error of its own. Refuse at the proxy (or its firewall) there, and answer with a 429 the proxy can log.
+
 ## Examples
 
 ### Minimal serve

@@ -35,7 +35,7 @@ It ships as a **def / impl split**:
   primitives also live on this entry, unchanged.
 - `@ayepi/rate/server` augments `rateLimit` with **`.server(def, opts)`**, which binds the
   policy. The policy options (`key`, `limit`, `window`, `algorithm`, `store`, `prefix`,
-  `countRejected`, `status`, `message`, `headers`, `alwaysHeaders`, `skip`) live here. Bind
+  `countRejected`, `status`, `message`, `headers`, `alwaysHeaders`, `skip`, `jail`, `banned`) live here. Bind
   the pair with `implement(api).middleware(...)`.
 
 Cross-reference: middleware composition (def vs impl, `requires`, `StackCtx`,
@@ -119,6 +119,8 @@ Everything below is exported. `@internal` symbols are intentionally omitted.
 | `RateLimitedBacklogInfo` | interface | `{ pending, nonEmptyForMs }` passed to the doer's `onBacklog`. |
 | `MemoryStoreOptions` | interface | `{ sweepEvery?, idleMs? }` — tune `memoryStore` eviction. |
 | `Limiter` | interface | The object `limiter()` returns. |
+| `jail` | function | Escalation for repeat offenders: strikes within a window → a ban that grows with each repeat (see "Escalation: `jail`"). |
+| `Jail` / `JailOptions` / `JailStatus` / `JailBan` | interfaces | The jail, its options, a key's standing, and a ban as `onBan` hears of it. |
 
 ### Server subpath `@ayepi/rate/server`
 
@@ -216,6 +218,10 @@ interface RateLimitServerOptions<M extends AnyMiddleware> {
   readonly failOpen?: boolean;
   /** Observe a store error (e.g. Redis down). Fires regardless of `failOpen`. Off by default; must not throw. */
   readonly onError?: (err: unknown) => void;
+  /** Escalate repeat offenders: each rejection is a strike; a jailed key is refused before the store is consulted. */
+  readonly jail?: Jail;
+  /** The answer for a jailed key (default the over-limit response, `Retry-After` = the rest of the ban). */
+  readonly banned?: (info: RateLimitInfo, io: RateKeyIO<StackCtx<ReqOf<M>>>) => Response;
 }
 ```
 
@@ -492,6 +498,74 @@ The header map `rateLimitResponse` and the middleware's `alwaysHeaders` both use
 ```ts
 const r = await lim.check(userId)
 for (const [k, v] of Object.entries(rateLimitHeaders(r))) res.headers.set(k, v)
+```
+
+---
+
+## Escalation: `jail`
+
+A rate limit judges each request on its own: a client over the limit gets a 429 and is back to full speed when its
+window resets. A jail remembers who keeps going over. Each rejection is a **strike**; `strikes` of them within
+`within` put the key in jail for a **ban**, during which every request is refused without consulting the store. A key
+jailed again within `forget` of its last ban gets a longer one (`growth`×, up to `maxBan`); a key that stays clean
+for `forget` starts over from the first length.
+
+```ts
+function jail(opts?: JailOptions): Jail
+
+interface JailOptions {
+  readonly strikes?: number;   // rejections within `within` that jail a key (default 10)
+  readonly within?: number;    // the strike window, ms (default 60_000)
+  readonly ban?: number;       // the first ban, ms (default 60_000)
+  readonly growth?: number;    // each further ban is this many times longer (default 2, at least 1)
+  readonly maxBan?: number;    // the longest ban, ms (default 24 h; raised to `ban` when below it)
+  readonly forget?: number;    // how long after its last ban a key's record is kept, ms (default 24 h)
+  readonly maxKeys?: number;   // keys remembered; the least recently seen goes first (default 100_000)
+  readonly now?: () => number; // clock (default Date.now)
+  readonly onBan?: (key: string, ban: JailBan) => void; // told of each ban ({ until, length, count }); a throw is ignored
+}
+
+interface Jail {
+  check(key: string): JailStatus;   // the standing now; records nothing
+  strike(key: string): JailStatus;  // one rejection; `banned` when this strike jailed it (or it already was)
+  ban(key: string): JailStatus;     // jail it now, for its next ban length
+  release(key: string): void;       // forget it entirely
+  banned(): Array<{ key: string; until: number; count: number }>;
+  readonly size: number;
+}
+
+interface JailStatus { banned: boolean; retryAfter: number; until: number; count: number; strikes: number }
+```
+
+- A non-positive option (or a `growth` below 1) throws a `RangeError`.
+- Strikes while a key is jailed don't lengthen its ban; the strike count restarts after each ban.
+- State is in memory, per process. It is bounded by `maxKeys`, and a key with no strikes and no record is dropped.
+
+**In the middleware.** `rateLimit.server(def, { jail })` checks the jail before the store, so a jailed key costs no
+store round trip, and strikes every over-limit rejection. The jail sees the prefixed key (`prefix + key(io)`). The
+refusal is the usual over-limit response with `retryAfter`/`Retry-After` set to the rest of the ban (the strike that
+jails a key already answers with the ban's length); `banned: (info, io) => Response` answers jailed keys differently,
+e.g. `dropConnection()` from `@ayepi/node` to close the connection instead:
+
+```ts
+import { jail } from '@ayepi/rate'
+import { rateLimit } from '@ayepi/rate/server'
+
+const offenders = jail({ strikes: 20, within: 60_000, ban: 60_000, growth: 4, maxBan: 3_600_000 })
+implement(api).middleware(rateLimit.server(limit, {
+  key: (io) => clientIp(io.req), limit: 100, window: 60_000,
+  jail: offenders,
+}))
+```
+
+**Standalone.** The same calls guard anything:
+
+```ts
+const lim = limiter({ limit: 600, window: 60_000, algorithm: 'token-bucket' })
+const j = jail({ strikes: 30, ban: 60_000 })
+
+if (j.check(ip).banned) return tooMany()
+if (!(await lim.check(ip)).allowed) { j.strike(ip); return tooMany() }
 ```
 
 ---

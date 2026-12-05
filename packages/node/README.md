@@ -20,7 +20,8 @@ process.on('SIGTERM', () => void close())
 Bodies stream both ways without buffering, response writes respect backpressure,
 and a client disconnect aborts your handler's `signal`. Also exports
 `createRequestListener(app)` and `handleUpgrade(app, server, path)` for mounting
-on an existing server.
+on an existing server, `remoteAddress(req)` (the TCP peer a request came from) and
+`dropConnection()` (a response the adapter answers by closing the connection, for clients that get nothing more).
 
 See the [full documentation](https://github.com/pdiffenderfer/ayepi#running-it).
 
