@@ -1,6 +1,6 @@
 {
   "name": "@ayepi/postgres",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Postgres backends for ayepi (node-postgres) — the @ayepi/work Queue, Store and PubSub, and an @ayepi/rate store, on a pool the app supplies",
   "license": "MIT",
   "publishConfig": {
