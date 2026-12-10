@@ -410,7 +410,7 @@ export class CallerRateLimited extends Error {
  * Internals — the layer pipeline
  * ========================================================================== */
 
-const KEY_SEP = ' ';
+const KEY_SEP = '\u0000';
 const abortError = (reason: string): DOMException => new DOMException(reason, 'AbortError');
 
 /** A signal that aborts when any input signal aborts (a portable `AbortSignal.any`). */
