@@ -226,7 +226,7 @@ export function createMetrics(opts: MetricsOptions = {}): Metrics {
   const schedule = opts.schedule ?? ((flush: () => void): void => queueMicrotask(flush));
 
   const families = new Map<string, StatMeta>();
-  const series = new Map<string, Series>(); // keyed by `name labelKey`
+  const series = new Map<string, Series>(); // keyed by `name\u0000labelKey`
 
   const subscribers = new Set<(changed: readonly StatValue[]) => void>();
   const dirty = new Set<Series>();
@@ -259,7 +259,7 @@ export function createMetrics(opts: MetricsOptions = {}): Metrics {
     if (existing && existing.kind !== kind) {throw new Error(`metric "${name}" already exists as a ${existing.kind}, not a ${kind}`);}
     const meta: StatMeta = existing ?? { name, kind, description: extra?.description, unit: extra?.unit };
     if (!existing) {families.set(name, meta);}
-    const key = `${name} ${labelKey(labels)}`;
+    const key = `${name}\u0000${labelKey(labels)}`;
     let s = series.get(key);
     if (!s) {
       s = { meta, labels: { ...labels }, value: 0, hist: kind === 'summary' ? makeHistogram(bounds, quantiles) : null };
@@ -312,7 +312,7 @@ export function createMetrics(opts: MetricsOptions = {}): Metrics {
     },
     list: () => [...series.values()].map(toValue),
     get: (name, labels = {}) => {
-      const s = series.get(`${name} ${labelKey(labels)}`);
+      const s = series.get(`${name}\u0000${labelKey(labels)}`);
       return s ? toValue(s) : undefined;
     },
     subscribe: (listener) => {

@@ -69,7 +69,8 @@ for (const name of todo) {
   console.log(`\n=== ${name}@${version}`);
   const packed = execFileSync('pnpm', ['pack', '--pack-destination', out], { cwd: dir, encoding: 'utf8', shell });
   const tarball = packed.trim().split(/\r?\n/).pop().trim();
-  const args = ['publish', tarball, '--access', 'public'];
+  // A backport line: never move npm's latest back from the newer release
+  const args = ['publish', tarball, '--access', 'public', '--tag', 'backport'];
   if (ci) args.push('--provenance');
   if (dryRun) args.push('--dry-run');
   const result = spawnSync('npm', args, { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', shell });
