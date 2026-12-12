@@ -12,6 +12,9 @@ import { serve } from '../src/index';
 /* a deferred the abort handler resolves so the test can observe the server-side abort */
 let abortSeen!: () => void;
 const abortObserved = new Promise<void>((r) => (abortSeen = r));
+/* resolved when the waitAbort handler is running, so the test disconnects only once the request reached it */
+let waitAbortRunning!: () => void;
+const waitAbortStarted = new Promise<void>((r) => (waitAbortRunning = r));
 
 const api = spec({
   endpoints: {
@@ -68,6 +71,7 @@ const handlers = impl.handlers({
   },
   waitAbort: ({ signal }) =>
     new Promise((resolve) => {
+      waitAbortRunning();
       signal.addEventListener('abort', () => {
         abortSeen();
         resolve({ ok: false });
@@ -135,7 +139,7 @@ describe('ayepi-node serve', () => {
   it('aborts the handler signal when the client disconnects', async () => {
     const ac = new AbortController();
     const p = fetch(`${base}/waitAbort`, { method: 'POST', signal: ac.signal }).catch(() => undefined);
-    await new Promise((r) => setTimeout(r, 100));
+    await waitAbortStarted; // the request reached the handler
     ac.abort();
     await p;
     await expect(Promise.race([abortObserved, new Promise((_, rej) => setTimeout(() => rej(new Error('no abort')), 5000))])).resolves.toBeUndefined();

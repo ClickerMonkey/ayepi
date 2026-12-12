@@ -38,14 +38,14 @@ const flakyStore = (): { store: Store; ctl: { down: boolean; calls: number } } =
   return { store, ctl };
 };
 
-/** A manual clock plus deps for a fast (5ms) tick loop; `fired` records each enqueue. */
+/** A manual clock plus deps for a fast (5ms) tick loop; `fired` records each enqueue, `clock.reads` each clock read. */
 const harness = (store: Store, over: Partial<ScheduleDeps> = {}) => {
-  const clock = { t: 10_000_000 };
+  const clock = { t: 10_000_000, reads: 0 };
   const fired: unknown[] = [];
   const reports: unknown[] = [];
   const deps: ScheduleDeps = {
     store,
-    now: () => clock.t,
+    now: () => (clock.reads++, clock.t),
     enqueueRaw: async (_type, input) => void fired.push(input),
     report: (err) => void reports.push(err),
     prefix: 'p:',
@@ -56,6 +56,11 @@ const harness = (store: Store, over: Partial<ScheduleDeps> = {}) => {
   return { clock, fired, reports, deps };
 };
 const t = defineWork('t', (_i: number, ctx) => ctx.void());
+/** Wait for the loop's next tick to have read the clock (it computes a pending fire time first thing). */
+const nextTick = async (clock: { reads: number }): Promise<void> => {
+  const n = clock.reads;
+  await until(() => clock.reads > n);
+};
 /** Fire once per whole second after `from`. */
 const everySecond = (run: ScheduleConfig['run']): ScheduleConfig => ({ name: 's', next: (from) => (Math.floor(from / 1000) + 1) * 1000, run });
 
@@ -95,7 +100,7 @@ describe('schedule tick resilience', () => {
       h.clock.t += 6000; // the occurrence is now older than the lease TTL
       ctl.down = false;
       await until(() => h.reports.some((e) => String(e).includes('skipped')));
-      await wait(30); // the next tick computes the following fire time
+      await nextTick(h.clock); // the next tick computes the following fire time, before the clock moves
       h.clock.t += 1000;
       await until(() => h.fired.length === 1);
       expect(h.fired).toEqual([1]); // the stale occurrence never fired; the next one did
@@ -162,7 +167,7 @@ describe('schedule tick resilience', () => {
       h.clock.t += 1000;
       await until(() => h.reports.length === 1 && h.fired.length === 1);
       expect(String(h.reports[0])).toContain('next failed');
-      await wait(30); // the next tick computes the following fire time
+      await nextTick(h.clock); // the next tick computes the following fire time, before the clock moves
       h.clock.t += 1000;
       await until(() => h.fired.length === 2);
       expect(h.fired).toEqual([1, 2]); // the fired occurrence was not fired again
@@ -174,11 +179,12 @@ describe('schedule tick resilience', () => {
   it('cancelling while a tick is in flight stops the loop', async () => {
     let release!: () => void;
     const gate = new Promise<boolean>((r) => (release = () => r(true)));
-    const store: Store = { ...memoryStore(), setIfNotExists: () => gate };
+    let claiming = false;
+    const store: Store = { ...memoryStore(), setIfNotExists: () => ((claiming = true), gate) };
     const h = harness(store);
     const cancel = startSchedule(everySecond(() => t(1)), h.deps);
     h.clock.t += 1000;
-    await wait(20);
+    await until(() => claiming); // a tick is in flight, waiting on its lease
     cancel();
     release();
     await wait(30);

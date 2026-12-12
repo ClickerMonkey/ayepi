@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { createWork, defineWork, defineBatchWork, RetryAbort, type FailureClassifier } from '../src/index';
+import { createWork, defineWork, defineBatchWork, memoryBackend, RetryAbort, type FailureClassifier } from '../src/index';
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -156,10 +156,12 @@ describe('failure routing — RetryAbort, abort, rate-limit deferral', () => {
       () => (calls++, Promise.reject(new Error('flap'))),
       { retry: { attempts: 5, base: 1000, factor: 2, jitter: 0 } }, // first retry waits ~1000ms
     );
-    const w = createWork({ work: [flap] as const, pollInterval: 5, visibility: 5000, heartbeat: 2000 });
+    const now = (): number => 1_000_000; // the test's clock stands still: the ~1000ms backoff can't elapse however slow the machine
+    const w = createWork({ work: [flap] as const, ...memoryBackend({ now }), now, pollInterval: 5, visibility: 5000, heartbeat: 2000 });
     try {
       w.enqueue(flap({}));
-      await wait(60); // well under the first backoff
+      for (const end = Date.now() + 5000; calls === 0 && Date.now() < end;) {await wait(5);} // the first run
+      await wait(60); // a dozen polls: none may pick the retry up early
       expect(calls).toBe(1); // re-entry is delayed (not an immediate hot-loop toward the DLQ)
     } finally {
       await w.stop();

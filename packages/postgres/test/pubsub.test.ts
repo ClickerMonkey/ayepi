@@ -6,7 +6,6 @@ let pool: LitePool;
 beforeAll(async () => void (pool = await litePool()));
 afterAll(() => pool.close());
 beforeEach(() => {
-  pool.connectDelay = 0;
   pool.failConnects(0);
 });
 
@@ -24,10 +23,17 @@ async function pair(opts: Omit<PostgresPubSubOptions, 'prefix'> = {}) {
   return { prefix, a, b, heardA, heardB, offA, offB, errors };
 }
 
+/** The one live connection opened since `baseline`: the listening connection. */
+function listener(baseline: number): FakeClient {
+  const live = pool.clients.slice(baseline).filter((c) => !c.released);
+  expect(live).toHaveLength(1);
+  return live[0]!;
+}
+
 describe('postgresPubSub', () => {
   it('delivers locally at once and to other processes by NOTIFY, each exactly once', async () => {
     const { a, b, heardA, heardB } = await pair();
-    await wait(50); // both listening
+    await Promise.all([a.listening, b.listening]);
     await a.publish('hello');
     expect(heardA).toEqual(['hello']); // local, synchronous with the publish
     await until(() => heardB.length === 1);
@@ -42,7 +48,7 @@ describe('postgresPubSub', () => {
 
   it('a message too large for a notification is read back from the table', async () => {
     const { a, b, heardB } = await pair();
-    await wait(50);
+    await Promise.all([a.listening, b.listening]);
     const big = 'x'.repeat(10_000);
     await a.publish(big);
     await until(() => heardB.length === 1);
@@ -58,9 +64,8 @@ describe('postgresPubSub', () => {
     const heard: string[] = [];
     const baseline = pool.clients.length;
     ps.subscribe((m) => heard.push(m));
-    await until(() => pool.clients.length > baseline);
-    const c = pool.clients[baseline]!;
-    await wait(30);
+    await ps.listening;
+    const c = listener(baseline); // the listening connection (the migration's client came first and is released)
     await other.publish('real');
     await until(() => heard.length === 1);
     const { rows } = await pool.query(`SELECT max(id)::integer AS id FROM ${prefix}pubsub`);
@@ -80,7 +85,7 @@ describe('postgresPubSub', () => {
 
   it('polls when listen is false', async () => {
     const { a, b, heardA, heardB, errors } = await pair({ listen: false });
-    await wait(30);
+    await Promise.all([a.listening, b.listening]); // polling from a known position
     await a.publish('m1');
     await until(() => heardB.length === 1);
     await wait(40);
@@ -93,7 +98,7 @@ describe('postgresPubSub', () => {
 
   it('falls back to polling when the connection drops, then reconnects and listens again', async () => {
     const { a, b, heardB, errors } = await pair();
-    await wait(50);
+    await Promise.all([a.listening, b.listening]);
     const before = pool.clients.filter((c) => !c.released);
     for (const c of before) {c.emitter.emit('error', new Error('connection terminated'));}
     for (const c of before) {c.emitter.emit('end');} // after the error: ignored
@@ -112,7 +117,7 @@ describe('postgresPubSub', () => {
 
   it('an ended connection is replaced too', async () => {
     const { a, b, heardB } = await pair();
-    await wait(50);
+    await Promise.all([a.listening, b.listening]);
     for (const c of pool.clients.filter((x) => !x.released)) {c.emitter.emit('end');}
     await until(() => pool.clients.filter((c) => !c.released).length === 1);
     await a.publish('x');
@@ -155,25 +160,30 @@ describe('postgresPubSub', () => {
     const baseline = pool.clients.length;
 
     // unsubscribed while connecting: the connection is closed as soon as it arrives
-    pool.connectDelay = 40;
+    let release = pool.holdConnects();
+    let started = pool.connects;
     const off = ps.subscribe(() => {});
-    await wait(15);
+    await until(() => pool.connects > started); // the connect is in flight (held)
     off();
-    await wait(60);
+    release();
+    await until(() => pool.clients.length === baseline + 1); // it arrived...
+    await until(() => live().length === 0); // ...and was closed
     expect(pool.clients.length).toBe(baseline + 1);
-    expect(live()).toEqual([]);
 
     // stopped while a failing connect is in flight: no retry is scheduled
     pool.failConnects(1);
+    release = pool.holdConnects();
+    started = pool.connects;
     const off2 = ps.subscribe(() => {});
-    await wait(15);
+    await until(() => pool.connects > started);
     off2();
-    await wait(200);
+    release();
+    await until(() => errors.length === 1);
+    await wait(200); // past the first reconnect backoff (100 ms): a retry would have connected by now
     expect(live()).toEqual([]);
     expect(errors).toHaveLength(1);
 
     // stopped while a reconnect is pending: the retry is cancelled
-    pool.connectDelay = 0;
     pool.failConnects(1);
     const off4 = ps.subscribe(() => {});
     await until(() => errors.length === 2);
@@ -182,7 +192,6 @@ describe('postgresPubSub', () => {
     expect(live()).toEqual([]);
 
     // unsubscribed and resubscribed at once: one connection
-    pool.connectDelay = 0;
     ps.subscribe(() => {})();
     const heard: string[] = [];
     const off3 = ps.subscribe((m) => heard.push(m));
@@ -227,7 +236,7 @@ describe('postgresPubSub', () => {
     await ps.ready;
     let heard = 0;
     ps.subscribe(() => void heard++);
-    await wait(30);
+    await ps.listening; // polling from a known position: the rows below come after it
     await pool.query(`INSERT INTO ${prefix}pubsub (origin, body, at) SELECT 'elsewhere', 'm' || g, 0 FROM generate_series(1, 1100) AS g`);
     await until(() => heard === 1100);
     ps.close();
@@ -235,7 +244,7 @@ describe('postgresPubSub', () => {
 
   it('inlines bodies up to 7000 bytes in the notification and reads larger ones back, multibyte included', async () => {
     const { prefix, a, b, heardB } = await pair();
-    await wait(50);
+    await Promise.all([a.listening, b.listening]);
     const bodies = ['a'.repeat(7000), 'a'.repeat(7001), 'é'.repeat(3500), 'é'.repeat(3501), '€'.repeat(2334)];
     const from = pool.notifications.length;
     for (const body of bodies) {await a.publish(body);}
@@ -253,12 +262,11 @@ describe('postgresPubSub', () => {
     let heard = 0;
     const baseline = pool.clients.length;
     ps.subscribe(() => void heard++);
-    await until(() => pool.clients.length > baseline);
-    await wait(30);
+    await ps.listening; // listening from a known position: the rows below come after it
     await pool.query(`INSERT INTO ${prefix}pubsub (origin, body, at) SELECT 'e15e', 'm' || g, 0 FROM generate_series(1, 1234) AS g`); // no NOTIFY
     const { rows } = await pool.query(`SELECT max(id)::integer AS id FROM ${prefix}pubsub`);
     const top = (rows[0] as { id: number }).id;
-    pool.clients[baseline]!.emitter.emit('notification', { channel: `${prefix}pubsub`, payload: `${top}:e15e:m1234` });
+    listener(baseline).emitter.emit('notification', { channel: `${prefix}pubsub`, payload: `${top}:e15e:m1234` });
     await until(() => heard === 1234);
     await wait(30);
     expect(heard).toBe(1234);
@@ -272,7 +280,7 @@ describe('postgresPubSub', () => {
       const other = postgresPubSub(pool, { prefix, listen: false });
       const heard: string[] = [];
       ps.subscribe((m) => heard.push(m));
-      await wait(50);
+      await ps.listening;
       const late = Number(((await pool.query(`SELECT nextval('${prefix}pubsub_id_seq')::integer AS id`)).rows[0] as { id: number }).id); // allocated, not committed
       await other.publish('after');
       await until(() => heard.length === 1);
@@ -292,7 +300,7 @@ describe('postgresPubSub', () => {
     const other = postgresPubSub(pool, { prefix, listen: false });
     const heard: string[] = [];
     ps.subscribe((m) => heard.push(m));
-    await wait(50);
+    await ps.listening;
     const late = Number(((await pool.query(`SELECT nextval('${prefix}pubsub_id_seq')::integer AS id`)).rows[0] as { id: number }).id);
     await other.publish('after');
     await until(() => heard.length === 1);
@@ -309,7 +317,7 @@ describe('postgresPubSub', () => {
     const other = postgresPubSub(pool, { prefix, listen: false });
     const heard: string[] = [];
     ps.subscribe((m) => heard.push(m));
-    await wait(40);
+    await ps.listening;
     const seq = `${prefix}pubsub_id_seq`;
     await pool.query(`SELECT setval('${seq}', nextval('${seq}') + 1100)`); // 1101 ids stepped over
     await other.publish('one');
@@ -319,9 +327,16 @@ describe('postgresPubSub', () => {
     await until(() => heard.length === 2);
     const holes = pool.queries.filter((q) => q.text.includes('= ANY($1::bigint[])') && q.text.includes(`${prefix}pubsub`));
     expect((holes.at(-1)!.values![0] as unknown[]).length).toBe(1024);
-    await wait(250); // past retention: no more re-checks
+    await wait(250); // the gaps are now past retention (only "at least" matters here)
+    const reads = (): number => pool.queries.filter((q) => q.text.includes('WHERE id > $1') && q.text.includes(`${prefix}pubsub`)).length;
+    const nextRead = async (): Promise<void> => {
+      const n = reads();
+      await until(() => reads() > n);
+    };
+    await nextRead(); // a poll that started after they aged: it forgets them
     const before = pool.queries.length;
-    await wait(50);
+    await nextRead();
+    await nextRead(); // two more polls, neither re-checks a gap
     expect(pool.queries.slice(before).some((q) => q.text.includes('= ANY($1::bigint[])') && q.text.includes(`${prefix}pubsub`))).toBe(false);
     expect(heard).toEqual(['one', 'two']);
     ps.close();

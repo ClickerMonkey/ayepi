@@ -226,18 +226,27 @@ describe('every item ends exactly once', () => {
     }
   });
 
+  /*
+   * A lease shorter than the run and no heartbeat: the item is redelivered while it still runs. The clock is the
+   * test's, so the lease lapses exactly when the test moves it (never early, never too late on a busy machine), and
+   * each run waits for the other: the first until the duplicate has started, the duplicate until the first settled.
+   */
   it('a duplicate delivery that finishes second settles nothing', async () => {
     let runs = 0;
     const events: string[] = [];
     const slow = defineWork('slow', async (_i: { n: number }, ctx) => {
-      runs++;
-      await wait(60);
-      return ctx.result(runs);
+      const run = ++runs;
+      if (run === 1) {await until(() => runs >= 2);} // the duplicate is running
+      else {await until(() => events.includes('succeeded'));} // the first has settled
+      return ctx.result(run);
     });
-    // a lease shorter than the run and no heartbeat: the item is redelivered while it still runs
-    const w = createWork({ work: [slow] as const, pollInterval: 5, visibility: 20, heartbeat: 60_000, onEvent: (e) => void events.push(e.kind) });
+    let t = 1_000_000;
+    const now = (): number => t;
+    const w = createWork({ work: [slow] as const, ...memoryBackend({ now }), now, pollInterval: 5, visibility: 20, heartbeat: 60_000, onEvent: (e) => void events.push(e.kind) });
     try {
       const h = w.enqueue(slow({ n: 1 }));
+      await until(() => runs === 1);
+      t += 21; // the lease lapses: the loop redelivers the item while the first run still runs
       await h.group();
       await until(() => runs >= 2 && w.active().length === 0);
       expect(events.filter((e) => e === 'succeeded')).toHaveLength(1);
@@ -250,19 +259,28 @@ describe('every item ends exactly once', () => {
   it('a duplicate delivery that dead-letters or expires second settles nothing', async () => {
     let runs = 0;
     const events: string[] = [];
+    let settledBy = 'failed'; // the event the duplicate waits for before it throws too
     const doomed = defineWork('doomed', async (_i: { n: number }) => {
-      runs++;
-      await wait(60);
+      const run = ++runs;
+      if (run % 2 === 1) {await until(() => runs > run);} // the duplicate is running
+      else {await until(() => events.includes(settledBy));} // the first has settled
       throw new Error('nope');
     });
-    const w = createWork({ work: [doomed] as const, pollInterval: 5, visibility: 20, heartbeat: 60_000, retry: { attempts: 1 }, onEvent: (e) => void events.push(e.kind) });
+    let t = 1_000_000;
+    const now = (): number => t;
+    const w = createWork({ work: [doomed] as const, ...memoryBackend({ now }), now, pollInterval: 5, visibility: 20, heartbeat: 60_000, retry: { attempts: 1 }, onEvent: (e) => void events.push(e.kind) });
     try {
       const h = w.enqueue(doomed({ n: 1 }));
+      await until(() => runs === 1);
+      t += 21; // the lease lapses: redelivered while the first run still runs
       await h.group();
       await until(() => runs >= 2 && w.active().length === 0);
       expect(events.filter((e) => e === 'failed')).toHaveLength(1);
 
+      settledBy = 'expired';
       const late = w.enqueue(doomed({ n: 2 }), { timeout: 30, retry: { attempts: 3, base: 100, jitter: 0 } }); // the retry would land past the deadline → expire
+      await until(() => runs === 3);
+      t += 21; // the lease lapses before the 30 ms deadline: redelivered while the first run still runs
       await late.group();
       await until(() => runs >= 4 && w.active().length === 0);
       expect(events.filter((e) => e === 'expired')).toHaveLength(1);

@@ -1,9 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import { priorityDoer } from '@ayepi/core/doer';
-import { defineWork, defineBatchWork, createWork, type MemoryQueue, type WorkEvent } from '../src/index';
+import { defineWork, defineBatchWork, createWork, memoryBackend, type MemoryQueue, type WorkEvent } from '../src/index';
 
 /** Fast-polling engine options for tests. */
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
 
 describe('@ayepi/work engine', () => {
   it('enqueues and resolves the item result with .result()', async () => {
@@ -99,7 +107,7 @@ describe('@ayepi/work engine', () => {
     const w = createWork({ work: [slow] as const, ...fast, doer: priorityDoer({ max: 2 }) });
     try {
       const handles = [0, 1, 2, 3, 4].map(() => w.enqueue(slow({})).result());
-      await new Promise((r) => setTimeout(r, 60)); // let the loop pull/admit
+      await until(() => inFlight === 2); // the loop pulled and admitted up to the cap
       expect(peak).toBeLessThanOrEqual(2);
       release();
       await Promise.all(handles);
@@ -120,7 +128,7 @@ describe('@ayepi/work engine', () => {
     const w = createWork({ work: [hold] as const, ...fast, doer: priorityDoer({ max: 2 }) });
     try {
       const handles = [0, 1, 2, 3].map(() => w.enqueue(hold({})).result());
-      await new Promise((r) => setTimeout(r, 60));
+      await until(() => w.active().filter((a) => a.status === 'running').length === 2); // pulled and running up to the cap
       const active = w.active();
       expect(active.length).toBeGreaterThan(0);
       expect(active.filter((a) => a.status === 'running').length).toBeLessThanOrEqual(2);
@@ -174,13 +182,20 @@ describe('@ayepi/work engine', () => {
 
   it('serializes instance options: delay sets startAt = queueAt + delay', async () => {
     const at = defineWork('at', (_i: unknown, ctx) => ctx.result('ok'));
-    const w = createWork({ work: [at] as const, ...fast });
+    let t = 1_000_000; // a controlled clock: the item can't come due before the test says so, however slow the machine
+    const now = (): number => t;
+    const w = createWork({ work: [at] as const, ...memoryBackend({ now }), now, ...fast });
     try {
       const h = w.enqueue(at({}), { delay: 40 });
-      await new Promise((r) => setTimeout(r, 20));
-      const before = (await w.list()).find((s) => s.id === h.id)!;
+      const find = async () => (await w.list()).find((s) => s.id === h.id);
+      let before = await find();
+      while (!before) { // enqueued (the test's timeout bounds this)
+        await new Promise((r) => setTimeout(r, 5));
+        before = await find();
+      }
       expect(before.startAt).toBe(before.queueAt + 40);
       expect(before.status).toBe('pending'); // delayed, not yet run
+      t += 40; // now it's due
       await h.result();
       expect((await w.list()).find((s) => s.id === h.id)!.status).toBe('success');
     } finally {
@@ -309,8 +324,7 @@ describe('@ayepi/work engine', () => {
     const w = createWork({ work: [fire] as const, ...fast, unhandledWorkGroup: (info) => orphans.push(info.groupId) });
     try {
       const handle = w.enqueue(fire({})); // never awaited
-      await new Promise((r) => setTimeout(r, 200)); // past the orphan grace
-      expect(orphans).toContain(handle.groupId);
+      await until(() => orphans.includes(handle.groupId)); // finished, then the orphan grace passed
 
       const awaited = w.enqueue(fire({}));
       await awaited; // someone waited

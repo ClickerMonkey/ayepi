@@ -1,8 +1,16 @@
 import { describe, it, expect } from 'vitest';
-import { createWork, defineWork, setIdGenerator, priorityDoer, type WorkEvent } from '../src/index';
+import { createWork, defineWork, setIdGenerator, priorityDoer, memoryBackend, type WorkEvent } from '../src/index';
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await wait(5);
+  }
+};
 
 describe('WorkResult model — values, delegation, dependencies', () => {
   it('ctx.result is the self AND group value for a leaf work', async () => {
@@ -48,7 +56,7 @@ describe('WorkResult model — values, delegation, dependencies', () => {
     const w = createWork({ work: [flow, step] as const, ...fast });
     try {
       await w.enqueue(flow({})).group();
-      await wait(20);
+      await until(() => order.length >= 2);
       expect(order).toEqual(['a', 'b']); // b fired after a succeeded
     } finally {
       await w.stop();
@@ -102,7 +110,8 @@ describe('WorkResult model — metadata, deadlines, strict-return, id generator'
     let calls = 0;
     const events: WorkEvent[] = [];
     const flap = defineWork('flap', (_i: Record<never, never>, ctx) => (calls++, Promise.reject(new Error('flap'))), { retry: { attempts: 5, base: 50, jitter: 0 }, codec: undefined as never });
-    const w = createWork({ work: [flap] as const, ...fast, onEvent: (e) => events.push(e) });
+    const now = (): number => 1_000_000; // the test's clock stands still: the first run is never late for the 30ms deadline
+    const w = createWork({ work: [flap] as const, ...memoryBackend({ now }), now, ...fast, onEvent: (e) => events.push(e) });
     try {
       await expect(w.enqueue(flap({}), { timeout: 30 }).result()).rejects.toThrow(/deadline/);
       expect(calls).toBe(1); // first failure's backoff (50ms) lands past the 30ms deadline → no retry

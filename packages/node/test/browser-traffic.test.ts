@@ -237,12 +237,29 @@ describe('raw browser fetch traffic', () => {
   });
 });
 
+/** Every frame the client's socket received, so a test can wait for the server's own replies (an ack, a pong). */
+const received: string[] = [];
+class WatchedWS extends WS {
+  constructor(address: string, protocols?: string | string[]) {
+    super(address, protocols);
+    this.on('message', (data) => void received.push(String(data)));
+  }
+}
+const frame = (f: string): Record<string, unknown> => JSON.parse(f) as Record<string, unknown>;
+async function until(check: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 describe('real ayepi client + wsTransport over the wire', () => {
   let sdk: ReturnType<typeof client<typeof api>>;
   let transport: ReturnType<typeof wsTransport>;
 
   beforeAll(() => {
-    transport = wsTransport(wsUrl, { WebSocket: WS as unknown as WebSocketCtor, heartbeat: { interval: 40, timeout: 1000 } });
+    transport = wsTransport(wsUrl, { WebSocket: WatchedWS as unknown as WebSocketCtor, heartbeat: { interval: 40, timeout: 1000 } });
     // pass the spec directly — the client derives its zod-free manifest from it
     sdk = client<typeof api>({ baseUrl: base, manifest: api, ws: transport });
   });
@@ -299,11 +316,14 @@ describe('real ayepi client + wsTransport over the wire', () => {
 
   it('receives server-pushed events over the real WebSocket (+ heartbeat keeps it alive)', async () => {
     const got: string[] = [];
+    const from = received.length;
     const off = sdk.on('transcript', { room: 'r1' }, (d) => got.push(d.text));
-    await new Promise((r) => setTimeout(r, 120)); // connect + subscribe + a heartbeat cycle
-    app.emit('transcript', { room: 'r1' }, { text: 'live caption' });
-    app.emit('transcript', { room: 'other' }, { text: 'nope' });
-    await new Promise((r) => setTimeout(r, 80));
+    const since = (): Record<string, unknown>[] => received.slice(from).map(frame);
+    await until(() => since().some((m) => m.$status === 200 && !('data' in m))); // the server acked the subscription
+    await until(() => since().some((m) => m.pong === true)); // and answered a heartbeat
+    app.emit('transcript', { room: 'other' }, { text: 'nope' }); // different params → not delivered
+    app.emit('transcript', { room: 'r1' }, { text: 'live caption' }); // sent after it on the one socket
+    await until(() => got.length >= 1);
     expect(got).toEqual(['live caption']);
     expect(transport.state).toBe('open');
     off();

@@ -31,13 +31,15 @@ async function until(check: () => boolean, ms = 3000): Promise<void> {
   }
 }
 
-/** A hub on `port`: it greets systems, holds `wait` calls open, and calls systems back. */
+/** A hub on `port`: it greets systems, holds `wait` calls open (counting them), and calls systems back. */
 function startHub(port: number) {
   const systems = peers(systemLink);
+  let waiting = 0;
   const app = server(hubLink, [
     implement(hubLink).handlers({
       hello: ({ conn }) => ({ conn: conn!.id }),
       wait: async ({ signal }) => {
+        waiting++;
         await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
         return { done: true };
       },
@@ -45,16 +47,18 @@ function startHub(port: number) {
   ], { peers: systems });
   let listening = false;
   const close = serve(app, { port, hostname: '127.0.0.1', path: '/link', onListen: () => (listening = true) });
-  return { systems, close, ready: () => until(() => listening) };
+  return { systems, close, ready: () => until(() => listening), waiting: () => waiting };
 }
 
-/** A system that connects to the hub on `port`, serves `systemLink`, and counts aborted runs. */
+/** A system that connects to the hub on `port`, serves `systemLink`, and records started and aborted runs. */
 function startSystem(port: number) {
+  const running: string[] = [];
   const aborted: string[] = [];
   const local = server(systemLink, [
     implement(systemLink).handlers({
       run: async ({ data, signal }) => {
         if (data.fn === 'slow') {
+          running.push(data.fn);
           await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
           aborted.push(data.fn);
         }
@@ -71,7 +75,7 @@ function startSystem(port: number) {
     backoff: { initial: 20, max: 50, jitter: false },
   });
   const sdk = client<typeof hubLink>({ baseUrl: `http://127.0.0.1:${port}`, manifest: hubLink, ws: transport, serve: local, prefer: 'ws' });
-  return { sdk, transport, aborted };
+  return { sdk, transport, running, aborted };
 }
 
 /** Track how many times a promise settles (it must be exactly once). */
@@ -123,7 +127,7 @@ describe('peer link over a real socket', () => {
 
     const hubCall = track([...hub.systems][0]!.call('run', { fn: 'slow' }));
     const systemCall = track(sys.sdk.call('wait'));
-    await wait(30);
+    await until(() => sys.running.includes('slow') && hub.waiting() === 1); // both calls are in flight
     await hub.close();
 
     const [h, s] = await Promise.all([hubCall.result, systemCall.result]);
@@ -155,7 +159,7 @@ describe('peer link over a real socket', () => {
 
     const oldPeer = [...hub.systems][0]!;
     const hubCall = track(oldPeer.call('run', { fn: 'slow' }));
-    await wait(30);
+    await until(() => first.running.includes('slow')); // the call is running on the system
     first.transport.close();
 
     expect(await hubCall.result).toMatchObject({ ok: false, error: { code: 'DISCONNECTED' } });

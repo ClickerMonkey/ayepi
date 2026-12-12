@@ -3,6 +3,14 @@ import { createWork, defineWork, WorkDelayError, createMetrics, formatPrometheus
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
 
 /** A hand-built envelope body (what the engine parses out of `PulledWork.body`). */
 const envBody = (over: Record<string, unknown>): string =>
@@ -107,7 +115,7 @@ describe('per-type stats — metrics over @ayepi/core', () => {
     const noop = defineWork('noop', (_i: unknown, ctx) => ctx.void());
     const w = createWork({ work: [noop] as const, queue: q, store: memoryStore(), pubsub: memoryPubSub(), ...fast });
     try {
-      await wait(30);
+      await until(() => cval(w.metrics, WORK_METRICS.rescheduled, 'noop') >= 1); // pulled early, put back
       expect(cval(w.metrics, WORK_METRICS.rescheduled, 'noop')).toBe(1);
       expect(csum(w.metrics, WORK_METRICS.rescheduleTime, 'noop')?.min).toBeGreaterThan(50_000);
       expect(cval(w.metrics, WORK_METRICS.started, 'noop')).toBe(0); // never ran (not due)
@@ -128,7 +136,7 @@ describe('per-type stats — metrics over @ayepi/core', () => {
     const w = createWork({ work: [job] as const, ...fast });
     try {
       const h = w.enqueue(job({}));
-      await wait(20);
+      await until(() => cval(w.metrics, WORK_METRICS.running, 'slow') >= 1); // pulled and running (held by the gate)
       expect(cval(w.metrics, WORK_METRICS.running, 'slow')).toBe(1);
       expect(cval(w.metrics, WORK_METRICS.pending, 'slow')).toBe(0);
       expect(cval(w.metrics, WORK_METRICS.active, 'slow')).toBe(1);

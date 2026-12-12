@@ -8,6 +8,14 @@ import { createWork, defineWork, priorityDoer, memoryBackend, type WorkBacklogIn
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await wait(5);
+  }
+};
 
 /** A work type whose handler blocks until `release()` is called. */
 function blocked() {
@@ -31,8 +39,7 @@ describe('work — sustained-backlog watch', () => {
     });
     for (let i = 0; i < 8; i++) {void w.enqueue(def({}));}
 
-    await wait(70);
-    expect(seen.length).toBeGreaterThanOrEqual(1);
+    await until(() => seen.length >= 1); // behind for backlogAfterMs → fired
     expect(seen[0]!.active).toBeGreaterThan(0);
     expect(seen[0]!.backedUpForMs).toBeGreaterThanOrEqual(20);
 
@@ -44,20 +51,26 @@ describe('work — sustained-backlog watch', () => {
   it('stops firing once the loop catches up', async () => {
     const seen: WorkBacklogInfo[] = [];
     const { def, release } = blocked();
+    const backend = memoryBackend();
+    let pops = 0;
+    const pop = backend.queue.pop.bind(backend.queue);
+    backend.queue.pop = (max, visibility) => (pops++, pop(max, visibility));
     const w = createWork({
       work: [def] as const,
+      ...backend,
       ...fast,
       doer: priorityDoer({ max: 2 }),
       onBacklog: (i) => seen.push(i),
       backlogAfterMs: 20,
       backlogEveryMs: 15,
     });
-    for (let i = 0; i < 8; i++) {void w.enqueue(def({}));}
+    const results = Array.from({ length: 8 }, () => w.enqueue(def({})).result());
 
-    await wait(50);
-    expect(seen.length).toBeGreaterThanOrEqual(1);
+    await until(() => seen.length >= 1);
     release(); // drains → loop catches up → backlog watch resets (clears the timer)
-    await wait(40);
+    await Promise.all(results); // drained
+    const popped = pops;
+    await until(() => pops >= popped + 2); // a whole loop pass since: it popped a short share and reset the watch
     const settled = seen.length;
     await wait(40);
     expect(seen.length).toBe(settled); // no further fires once caught up
@@ -77,8 +90,7 @@ describe('work — sustained-backlog watch', () => {
     });
     for (let i = 0; i < 6; i++) {void w.enqueue(def({}));}
 
-    await wait(45);
-    expect(seen.length).toBeGreaterThanOrEqual(1);
+    await until(() => seen.length >= 1);
     expect(typeof seen[0]!.queued).toBe('number'); // memoryQueue implements size()
     expect(seen[0]!.queued).toBeGreaterThan(0);
 
@@ -111,8 +123,7 @@ describe('work — sustained-backlog watch', () => {
     });
     for (let i = 0; i < 6; i++) {void w.enqueue(def({}));}
 
-    await wait(45);
-    expect(seen.length).toBeGreaterThanOrEqual(1);
+    await until(() => seen.length >= 1);
     expect(seen[0]!.queued).toBeUndefined(); // no size() on the queue → depth omitted
     release();
     await w.stop();
@@ -142,8 +153,7 @@ describe('work — sustained-backlog watch', () => {
     });
     for (let i = 0; i < 6; i++) {void w.enqueue(def({}));}
 
-    await wait(45);
-    expect(seen.length).toBeGreaterThanOrEqual(1);
+    await until(() => seen.length >= 1);
     expect(seen[0]!.queued).toBeUndefined(); // size() threw → swallowed → depth omitted
     release();
     await w.stop();
@@ -161,7 +171,7 @@ describe('work — sustained-backlog watch', () => {
     });
     for (let i = 0; i < 5; i++) {void w.enqueue(def({}));}
 
-    await wait(45);
+    await until(() => fired >= 1);
     expect(fired).toBeGreaterThanOrEqual(1); // fired despite throwing, and the loop kept running
     release();
     await w.stop(); // still shuts down cleanly

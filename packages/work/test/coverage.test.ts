@@ -5,6 +5,24 @@ import * as workDefault from '../src/index';
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await wait(5);
+  }
+};
+/** Count the queue's `fail` calls (a deferral), so a test can wait for the engine to have handled an item. */
+const countFails = (b: ReturnType<typeof memoryBackend>): { n: number } => {
+  const fails = { n: 0 };
+  const fail = b.queue.fail.bind(b.queue);
+  b.queue.fail = (pulled, delay) => {
+    fails.n++;
+    return fail(pulled, delay);
+  };
+  return fails;
+};
 const size = (b: ReturnType<typeof memoryBackend>): number => (b.queue as unknown as { size(): number }).size();
 const dead = (b: ReturnType<typeof memoryBackend>): readonly unknown[] => (b.queue as unknown as { dead: readonly unknown[] }).dead;
 const fullDoer: Doer = { available: () => 0, do: () => {}, done: () => Promise.resolve() };
@@ -29,8 +47,7 @@ describe('coverage: engine edges', () => {
     const w = createWork({ work: [noop] as const, ...backend, ...fast });
     try {
       await Promise.resolve(backend.queue.push('not json'));
-      await wait(40);
-      expect(size(backend)).toBe(0); // acked/dropped
+      await until(() => size(backend) === 0); // acked/dropped
     } finally {
       await w.stop();
     }
@@ -42,8 +59,7 @@ describe('coverage: engine edges', () => {
     const w = createWork({ work: [noop] as const, ...backend, ...fast });
     try {
       await Promise.resolve(backend.queue.push(envFor({ type: 'ghost', attempt: 9, retry: { attempts: 3 } })));
-      await wait(40);
-      expect(dead(backend).length).toBeGreaterThanOrEqual(1);
+      await until(() => dead(backend).length >= 1);
     } finally {
       await w.stop();
     }
@@ -52,10 +68,11 @@ describe('coverage: engine edges', () => {
   it('defers an unknown type that still has attempts remaining', async () => {
     const noop = defineWork('noop', (_i: unknown, ctx) => ctx.result(0));
     const backend = memoryBackend();
+    const fails = countFails(backend);
     const w = createWork({ work: [noop] as const, ...backend, ...fast });
     try {
       await Promise.resolve(backend.queue.push(envFor({ type: 'ghost', attempt: 1, retry: { attempts: 3 } })));
-      await wait(40);
+      await until(() => fails.n >= 1); // handled: put back for later
       expect(dead(backend).length).toBe(0); // deferred, not dead-lettered
       expect(size(backend)).toBe(1);
     } finally {
@@ -69,7 +86,7 @@ describe('coverage: engine edges', () => {
     const w = createWork({ work: [noop] as const, ...backend, ...fast });
     try {
       await Promise.resolve(backend.queue.push(envFor({ type: 'noop', input: '{bad json' })));
-      await wait(40);
+      await until(() => dead(backend).length >= 1);
       expect(dead(backend).length).toBe(1);
     } finally {
       await w.stop();
@@ -79,6 +96,7 @@ describe('coverage: engine edges', () => {
   it('declines work via accept (deferred for another instance)', async () => {
     const ping = defineWork('ping', (_i: unknown, ctx) => ctx.result('P'));
     const backend = memoryBackend();
+    const fails = countFails(backend);
     let started = 0;
     let declined = false;
     const w = createWork({
@@ -93,7 +111,7 @@ describe('coverage: engine edges', () => {
     });
     try {
       w.enqueue(ping({}));
-      await wait(40);
+      await until(() => fails.n >= 1); // pulled, declined, put back
       expect(declined).toBe(true); // accept ran and returned false
       expect(started).toBe(0); // never executed here
       expect(size(backend)).toBe(1); // deferred, still queued
@@ -105,10 +123,11 @@ describe('coverage: engine edges', () => {
   it('defers when the per-type doer is saturated', async () => {
     const job = defineWork('job', (_i: unknown, ctx) => ctx.result(1), { doer: fullDoer });
     const backend = memoryBackend();
+    const fails = countFails(backend);
     const w = createWork({ work: [job] as const, ...backend, ...fast });
     try {
       w.enqueue(job({}));
-      await wait(40);
+      await until(() => fails.n >= 1); // pulled, refused by the doer, put back
       expect(size(backend)).toBe(1); // never admitted
     } finally {
       await w.stop();
@@ -118,10 +137,11 @@ describe('coverage: engine edges', () => {
   it('defers a batched type when its doer is saturated', async () => {
     const b = defineBatchWork('b', { size: 2, maxWait: 10, run: (xs: number[]) => xs, doer: fullDoer });
     const backend = memoryBackend();
+    const fails = countFails(backend);
     const w = createWork({ work: [b] as const, ...backend, ...fast });
     try {
       w.enqueue(b(1));
-      await wait(40);
+      await until(() => fails.n >= 1); // pulled, refused by the doer, put back
       expect(size(backend)).toBe(1);
     } finally {
       await w.stop();
@@ -307,8 +327,12 @@ describe('coverage: more engine edges', () => {
   });
 
   it('ignores malformed pub/sub messages while waiting (item + group waiters)', async () => {
+    let running = false;
+    let finish!: () => void;
+    const gate = new Promise<void>((r) => (finish = r));
     const slow = defineWork('slow', async (i: { v: number }, ctx) => {
-      await wait(40);
+      running = true;
+      await gate;
       return ctx.result(i.v);
     });
     const backend = memoryBackend();
@@ -317,8 +341,9 @@ describe('coverage: more engine edges', () => {
       const h = w.enqueue(slow({ v: 9 }));
       const rp = h.result();
       const gp = h.group();
-      await wait(10);
+      await until(() => running); // the item is running, so both waiters are listening
       backend.pubsub.publish('not-json-garbage'); // both subscribers must swallow the parse error
+      finish();
       expect(await rp).toBe(9);
       await gp;
     } finally {
@@ -438,10 +463,11 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     const w = createWork({ work: [echo] as const, store: backend.store, queue: backend.queue, pubsub: brokenPubsub(backend), ...fast, onError });
     try {
       w.enqueue(echo({ v: 1 }));
-      await wait(40);
+      await until(() => runs >= 1); // dispatched: stop() below drains the run, its commit included
     } finally {
       await w.stop();
     }
+    expect(size(backend)).toBe(0); // nothing re-queued for a retry
     return runs;
   };
 
@@ -483,7 +509,7 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     const w = createWork({ work: [echo] as const, store, queue: backend.queue, pubsub: backend.pubsub, ...fast, onError: (_e, p) => phases.push(p) });
     try {
       w.enqueue(echo({ v: 1 }));
-      await wait(40);
+      await until(() => phases.includes('commit'));
       expect(runs).toBe(1); // handler ran once; the failed commit didn't re-run it
       expect(phases).toContain('commit');
     } finally {
@@ -537,7 +563,7 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     const w = createWork({ work: [echo] as const, store, queue: backend.queue, pubsub: backend.pubsub, ...fast, portRetry: { attempts: 2, sleep: () => Promise.resolve() }, onError: (_e, p) => phases.push(p) });
     try {
       w.enqueue(echo({ v: 1 }));
-      await wait(40);
+      await until(() => phases.includes('commit'));
       expect(runs).toBe(1); // handler ran once; the exhausted commit retry didn't re-run it
       expect(phases).toContain('commit');
     } finally {
@@ -561,7 +587,7 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     try {
       w.enqueue(dbl(1));
       w.enqueue(dbl(2)); // a full batch of two
-      await wait(50);
+      await until(() => phases.includes('commit'));
       expect(runs).toBe(1); // the batch ran once; the commit failure didn't re-run it
       expect(phases).toContain('commit');
     } finally {
@@ -583,8 +609,7 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     };
     const w = createWork({ work: [noop] as const, store: backend.store, queue, pubsub: backend.pubsub, ...fast, onError: (_e, p) => phases.push(p) });
     try {
-      await wait(25); // the loop polls; pop throws → reported as 'queue'; it sleeps and retries
-      expect(phases).toContain('queue');
+      await until(() => phases.includes('queue')); // the loop polls; pop throws → reported as 'queue'; it sleeps and retries
       fail = false;
       expect(await w.enqueue(noop({ v: 5 })).result()).toBe(5); // the loop recovered and processes normally
     } finally {
@@ -609,8 +634,7 @@ describe('coverage: fail-open against non-critical errors (onError)', () => {
     });
     try {
       w.enqueue(noop({ v: 1 }));
-      await wait(25); // pulled → accept throws → reported as 'queue', loop continues
-      expect(phases).toContain('queue');
+      await until(() => phases.includes('queue')); // pulled → accept throws → reported as 'queue', loop continues
     } finally {
       await w.stop();
     }

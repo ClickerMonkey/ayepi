@@ -34,8 +34,10 @@ export interface LitePool extends PgPool {
   fail(match: RegExp, error?: Error): void;
   /** Make the next `n` `connect()` calls throw. */
   failConnects(n: number): void;
-  /** Delay every `connect()` this long (ms). */
-  connectDelay: number;
+  /** How many `connect()` calls have started (held, delayed or failing ones included). */
+  connects: number;
+  /** Hold every `connect()` (started from now on, or waiting) until the returned release is called. */
+  holdConnects(): () => void;
   /** Every notification the database sent, in order. */
   readonly notifications: PgNotification[];
   /** Every query run (pool or client), in order. */
@@ -53,6 +55,7 @@ export async function litePool(): Promise<LitePool> {
   const clients: FakeClient[] = [];
   const listening = new Map<FakeClient, Set<string>>();
   let connectFailures = 0;
+  let connectGate: Promise<void> = Promise.resolve();
   const notifications: PgNotification[] = [];
   const queries: { text: string; values?: unknown[] }[] = [];
   await db.onNotification((channel, payload) => {
@@ -73,7 +76,12 @@ export async function litePool(): Promise<LitePool> {
     clients,
     fail: (match, error = new Error(`injected: ${match}`)) => void faults.push({ match, error }),
     failConnects: (n) => void (connectFailures = n),
-    connectDelay: 0,
+    connects: 0,
+    holdConnects() {
+      let release!: () => void;
+      connectGate = new Promise<void>((r) => (release = r));
+      return release;
+    },
     notifications,
     queries,
     async query(text, values) {
@@ -85,7 +93,8 @@ export async function litePool(): Promise<LitePool> {
       }
     },
     async connect() {
-      if (pool.connectDelay) {await wait(pool.connectDelay);}
+      pool.connects++;
+      await connectGate;
       if (connectFailures > 0) {
         connectFailures--;
         throw new Error('injected: connect');
@@ -151,7 +160,7 @@ let n = 0;
 export const fresh = (): string => `t${++n}_${Math.random().toString(36).slice(2, 8)}_`;
 
 export const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-export async function until(check: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
+export async function until(check: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
   const end = Date.now() + ms;
   while (!(await check())) {
     if (Date.now() > end) {throw new Error('timed out');}

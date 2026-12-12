@@ -3,6 +3,14 @@ import { createWork, defineWork, defineBatchWork, memoryBackend, type Doer } fro
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await wait(5);
+  }
+};
 /** A doer that throws synchronously on handoff (a misbehaving custom doer). */
 const throwingDoer = (): Doer => ({
   available: () => 1,
@@ -63,7 +71,7 @@ describe('lifecycle ownership — no leaked state', () => {
     const w = createWork({ work: [job] as const, ...fast, onError: (_e, phase) => phases.push(phase) });
     try {
       w.enqueue(job({}));
-      await wait(20);
+      await until(() => phases.includes('queue') && w.active().length === 0);
       expect(w.active()).toEqual([]); // claim released even though the doer threw on handoff
       expect(phases).toContain('queue'); // the routing error was reported, loop survived
     } finally {
@@ -123,7 +131,7 @@ describe('lifecycle ownership — no leaked state', () => {
     const w = createWork({ work: [dbl] as const, ...fast, onError: (_e, phase) => phases.push(phase) });
     try {
       w.enqueue(dbl(1));
-      await wait(30);
+      await until(() => phases.includes('queue') && w.active().length === 0);
       expect(w.active()).toEqual([]); // the buffered item's claim was released
       expect(phases).toContain('queue');
     } finally {

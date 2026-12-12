@@ -3,6 +3,14 @@ import { createWork, defineWork, defineBatchWork, WorkDelayError, memoryQueue, m
 
 const fast = { pollInterval: 5, visibility: 5000, heartbeat: 2000 } as const;
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** Wait for a condition the engine reaches on its own time (a busy machine can take far longer than a few polls). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await wait(5);
+  }
+};
 
 /** A hand-built envelope body (what the engine parses out of `PulledWork.body`). */
 const envBody = (over: Record<string, unknown>): string =>
@@ -103,7 +111,7 @@ describe('WorkDelayError / runAt scheduling', () => {
     const noop = defineWork('noop', (_i: unknown, ctx) => (ran = true, ctx.void()));
     const w = createWork({ work: [noop] as const, queue: q, store: memoryStore(), pubsub: memoryPubSub(), ...fast });
     try {
-      await wait(30);
+      await until(() => acked); // pulled early and handled
       expect(ran).toBe(false); // not due → never started
       expect(acked).toBe(true); // the old delivery was acked...
       expect(pushes.at(-1)).toBeGreaterThan(50_000); // ...and a fresh message pushed with ~the remaining delay
@@ -131,7 +139,7 @@ describe('WorkDelayError / runAt scheduling', () => {
     const noop = defineWork('noop2', (_i: unknown, ctx) => ctx.void());
     const w = createWork({ work: [noop] as const, queue: q, store: memoryStore(), pubsub: memoryPubSub(), pollInterval: 5, visibility: 5000, heartbeat: 2000 });
     try {
-      await wait(60);
+      await until(() => pushes > 2);
       expect(dead).toEqual([]); // bounced many times (attempts:1) yet NEVER dead-lettered
       expect(pushes).toBeGreaterThan(2); // it was repeatedly re-pushed fresh
       expect(acks).toBe(pushes); // each bounce acked the old + pushed a new (1:1)
@@ -153,7 +161,7 @@ describe('per-type queues + fair polling', () => {
     try {
       w.enqueue(a({}));
       w.enqueue(b({}));
-      await wait(60);
+      await until(() => ranA && ranB && qB.size() === 0);
       expect(ranA).toBe(true);
       expect(ranB).toBe(true); // not starved — its own queue is serviced
       expect(qB.size()).toBe(0); // acked on its own queue
@@ -169,7 +177,7 @@ describe('per-type queues + fair polling', () => {
     const w = createWork({ work: [known] as const, queue: qDefault, store: memoryStore(), pubsub: memoryPubSub(), ...fast });
     try {
       qOther.push(envBody({ id: 'u', type: 'mystery', startAt: 0 })); // an unknown type, on the non-default queue
-      await wait(40);
+      await until(() => qOther.dead.length === 1 && qOther.size() === 0);
       expect(qOther.size()).toBe(0); // acked on the source queue
       expect(qOther.dead.length).toBe(1); // dead-lettered on the source queue
       expect(qDefault.dead.length).toBe(0); // not the default
@@ -223,8 +231,7 @@ describe('dynamic backpressure', () => {
       await wait(40);
       expect(ran).toBe(false); // held off despite a free doer + queued work
       paused = false;
-      await wait(40);
-      expect(ran).toBe(true); // released → taken and run
+      await until(() => ran); // released → taken and run
     } finally {
       await w.stop();
     }

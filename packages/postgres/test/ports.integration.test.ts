@@ -22,6 +22,11 @@ const pubsub = (...args: Parameters<typeof postgresPubSub>): ReturnType<typeof p
   subs.push(ps);
   return ps;
 };
+/** A clock the test moves: lease, delay and ttl deadlines pass when the test says so, never because the runner stalled. */
+const manualClock = (): { now: () => number; advance: (ms: number) => void } => {
+  let t = Date.now();
+  return { now: () => t, advance: (ms) => void (t += ms) };
+};
 /* each test's replicas go away with it, so the server's connection limit is never reached */
 afterEach(async () => {
   for (const s of subs) {s.close();}
@@ -58,13 +63,14 @@ describe('postgresQueue on a real server', () => {
 
   it('a lapsed lease is redelivered with attempt + 1 on another replica; the stale ack is refused', async () => {
     const prefix = fresh();
-    const a = postgresQueue(replica(), { prefix });
-    const b = postgresQueue(replica(), { prefix });
+    const clock = manualClock();
+    const a = postgresQueue(replica(), { prefix, now: clock.now });
+    const b = postgresQueue(replica(), { prefix, now: clock.now });
     await a.push('job');
     const [first] = await a.pop(1, 200);
     expect(first?.attempt).toBe(1);
     expect(await b.pop(1, 200)).toEqual([]);
-    await wait(250);
+    clock.advance(250);
     const [second] = await b.pop(1, 10_000);
     expect(second).toMatchObject({ body: 'job', attempt: 2 });
     await a.ack(first!); // stale
@@ -109,12 +115,13 @@ describe('postgresQueue on a real server', () => {
 
   it('heartbeat extends the lease past its first deadline', async () => {
     const prefix = fresh();
-    const a = postgresQueue(replica(), { prefix });
-    const b = postgresQueue(replica(), { prefix });
+    const clock = manualClock();
+    const a = postgresQueue(replica(), { prefix, now: clock.now });
+    const b = postgresQueue(replica(), { prefix, now: clock.now });
     await a.push('long');
     const [p] = await a.pop(1, 300);
     for (let i = 0; i < 4; i++) {
-      await wait(150);
+      clock.advance(150);
       await a.heartbeat(p!, 300);
       expect(await b.pop(1, 300)).toEqual([]); // 600 ms in, still held
     }
@@ -123,15 +130,16 @@ describe('postgresQueue on a real server', () => {
   });
 
   it('a delayed push becomes visible on time; fail puts it back after its delay', async () => {
-    const q = postgresQueue(replica(), { prefix: fresh() });
+    const clock = manualClock();
+    const q = postgresQueue(replica(), { prefix: fresh(), now: clock.now });
     await q.push('later', { delay: 300 });
     expect(await q.pop(1, 1000)).toEqual([]);
-    await wait(350);
+    clock.advance(350);
     const [p] = await q.pop(1, 1000);
     expect(p?.body).toBe('later');
     await q.fail(p!, 300);
     expect(await q.pop(1, 1000)).toEqual([]);
-    await wait(350);
+    clock.advance(350);
     expect((await q.pop(1, 1000))[0]?.attempt).toBe(2);
   });
 
@@ -198,11 +206,12 @@ describe('postgresStore on a real server', () => {
 
   it('ttl expiry is lazy for reads and swept on demand', async () => {
     const prefix = fresh();
-    const s = postgresStore(replica(), { prefix });
+    const clock = manualClock();
+    const s = postgresStore(replica(), { prefix, now: clock.now });
     await s.set('t', 'v', 150);
     await s.set('keep', 'v');
     expect(await s.get('t')).toBe('v');
-    await wait(200);
+    clock.advance(200);
     expect(await s.get('t')).toBeUndefined();
     expect(await s.sweep()).toBe(1);
     expect(await s.get('keep')).toBe('v');
@@ -218,7 +227,7 @@ describe('postgresPubSub on a real server', () => {
     const heardB: string[] = [];
     a.subscribe((m) => heardA.push(m));
     b.subscribe((m) => heardB.push(m));
-    await wait(200);
+    await Promise.all([a.listening, b.listening]); // both subscribed: what is published from now on reaches them
     const big = 'é'.repeat(6000); // 12 000 bytes: over the notification limit
     await a.publish('one');
     await b.publish(big);
@@ -237,7 +246,7 @@ describe('postgresPubSub on a real server', () => {
     const b = pubsub(replica(), { prefix, poll: 50, onError: (e) => errors.push(e) });
     const heard: string[] = [];
     b.subscribe((m) => heard.push(m));
-    await wait(200);
+    await b.listening; // its LISTEN connection is up, so there is one to terminate
     const admin = replica(1);
     const killed = await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1 AND pid <> pg_backend_pid()`, [`LISTEN "${prefix}pubsub"`]);
     expect(killed.rowCount).toBe(1);
@@ -260,7 +269,7 @@ describe('postgresPubSub catch-up on a real server', () => {
     const b = pubsub(replica(), { prefix, poll: 60_000 }); // no polling help: only the reconnect catch-up
     const heard: string[] = [];
     b.subscribe((m) => heard.push(m));
-    await wait(200);
+    await b.listening;
     const admin = replica(1);
     await admin.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1`, [`LISTEN "${prefix}pubsub"`]);
     await Promise.all(Array.from({ length: 1300 }, (_v, i) => a.publish(`m${i}`)));

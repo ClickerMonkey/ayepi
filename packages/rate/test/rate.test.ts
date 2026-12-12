@@ -11,6 +11,14 @@ import { limiter, rateLimitResponse, memoryStore, rateLimitedDoer, type RateLimi
 
 /* ---------- algorithms via memoryStore (controlled `now`) ---------- */
 const consume = async (s: ReturnType<typeof memoryStore>, key: string, rule: RateLimitRule, now: number) => s.consume(key, rule, now, 1);
+/** Wait for a condition the drain loop reaches on its own time (a busy machine can take far longer than a few ms). */
+const until = async (check: () => boolean, ms = 5000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) {throw new Error('timed out');}
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
 
 describe('memoryStore algorithms', () => {
   it('fixed-window: allows up to the limit, then blocks, then resets', async () => {
@@ -367,33 +375,34 @@ describe('rateLimitedDoer — store errors are not fatal', () => {
     let ran = 0;
     const d = rateLimitedDoer({ limit: 5, window: 1000, store, retryFloor: 5, onError: (e) => errs.push(e) });
     d.do(async () => void ran++);
-    await new Promise((r) => setTimeout(r, 15)); // first drain: store throws → reported + re-armed
-    expect(errs.length).toBeGreaterThanOrEqual(1);
+    await until(() => errs.length >= 1); // first drain: store throws → reported + re-armed
     expect(ran).toBe(0);
     fail = false;
-    await new Promise((r) => setTimeout(r, 25)); // the re-check timer fires → store ok → admitted
-    expect(ran).toBe(1);
+    await until(() => ran === 1); // the re-check timer fires → store ok → admitted
     await d.done();
   });
 
   it('a throwing onError — or none at all — does not crash the drain loop', async () => {
-    const mkStore = (flag: { fail: boolean }): RateLimitStore => {
+    const mkStore = (flag: { fail: boolean; threw: number }): RateLimitStore => {
       const mem = memoryStore();
       return {
         consume: (k, rule, t) => {
-          if (flag.fail) {throw new Error('store down');}
+          if (flag.fail) {
+            flag.threw++;
+            throw new Error('store down');
+          }
           return mem.consume(k, rule, t, 1);
         },
       };
     };
     const cycle = async (onError?: (err: unknown) => void): Promise<number> => {
-      const flag = { fail: true };
+      const flag = { fail: true, threw: 0 };
       let ran = 0;
       const d = rateLimitedDoer({ limit: 5, window: 1000, store: mkStore(flag), retryFloor: 5, onError });
       d.do(async () => void ran++);
-      await new Promise((r) => setTimeout(r, 15)); // store throws → reported/swallowed + re-armed
+      await until(() => flag.threw >= 1); // store throws → reported/swallowed + re-armed
       flag.fail = false;
-      await new Promise((r) => setTimeout(r, 25)); // retry admits the task
+      await until(() => ran === 1); // retry admits the task
       await d.done();
       return ran;
     };
@@ -414,7 +423,8 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     const d = rateLimitedDoer({ limit: 100, window: 1000, algorithm: 'token-bucket', groupLimit: 1 });
     d.do(async () => void ran.push('a1'), { group: 'A' });
     d.do(async () => void ran.push('a2'), { group: 'A' }); // group A capped at 1
-    await wait(25);
+    await until(() => ran.length >= 1);
+    await wait(25); // a2 had its chance to be (wrongly) admitted
     expect(ran).toEqual(['a1']); // only one of group A is admitted; the other is deferred
   });
 
@@ -425,7 +435,8 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     // b1 is older than a2, so once a1 is admitted the drain considers b1 before a2 (oldest-first)
     d.do(async () => void ran.push('a2'), { group: 'A', createdAt: 2 }); // group A now capped → skipped
     d.do(async () => void ran.push('b1'), { group: 'B', createdAt: 1 }); // independent group → admitted
-    await wait(25);
+    await until(() => ran.length >= 2);
+    await wait(25); // a2 had its chance to be (wrongly) admitted
     expect(ran.sort()).toEqual(['a1', 'b1']);
     expect(ran).not.toContain('a2');
   });
@@ -435,7 +446,8 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     const d = rateLimitedDoer({ limit: 100, window: 1000, algorithm: 'token-bucket' }); // no default group limit
     d.do(async () => void ran.push('a1'), { group: 'A', groupLimit: 1 });
     d.do(async () => void ran.push('a2'), { group: 'A', groupLimit: 1 });
-    await wait(25);
+    await until(() => ran.length >= 1);
+    await wait(25); // a2 had its chance to be (wrongly) admitted
     expect(ran).toEqual(['a1']);
   });
 
@@ -444,7 +456,8 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     const d = rateLimitedDoer({ limit: 1, window: 1000, algorithm: 'token-bucket', groupLimit: 10 });
     d.do(async () => void ran.push('a'), { group: 'A' });
     d.do(async () => void ran.push('b'), { group: 'B' });
-    await wait(25);
+    await until(() => ran.length >= 1);
+    await wait(25); // the other had its chance to be (wrongly) admitted
     expect(ran).toHaveLength(1); // global cap of 1, regardless of group headroom
   });
 
@@ -453,7 +466,7 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     const d = rateLimitedDoer({ limit: 100, window: 1000, algorithm: 'token-bucket' });
     d.do(async () => void ran.push('x')); // no group
     d.do(async () => void ran.push('y'), { group: 'G' }); // group but no group limit anywhere
-    await wait(20);
+    await until(() => ran.length === 2);
     expect(ran.sort()).toEqual(['x', 'y']);
   });
 
@@ -463,7 +476,7 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     d.do(async () => void ran.push('a1'), { group: 'A', priority: 9 }); // groupKey → undefined ⇒ no group gate
     d.do(async () => void ran.push('a2'), { group: 'A', priority: 9 });
     d.do(async () => void ran.push('c')); // no task opts → groupKey({}) → undefined ⇒ no group gate
-    await wait(20);
+    await until(() => ran.length === 3);
     expect(ran.sort()).toEqual(['a1', 'a2', 'c']); // all admitted (group gate skipped, global has room)
   });
 
@@ -472,14 +485,16 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     const d = rateLimitedDoer({ limit: 100, window: 1000, groupLimit: 1 }); // no global algorithm → group uses the default (fixed-window)
     d.do(async () => void a.push('d1'), { group: 'D' });
     d.do(async () => void a.push('d2'), { group: 'D' });
-    await wait(20);
+    await until(() => a.length >= 1);
+    await wait(20); // d2 had its chance to be (wrongly) admitted
     expect(a).toEqual(['d1']);
 
     const b: string[] = [];
     const d2 = rateLimitedDoer({ limit: 100, window: 1000, algorithm: 'token-bucket' });
     d2.do(async () => void b.push('e1'), { group: 'E', groupLimit: 1, groupWindow: 1000, groupAlgorithm: 'fixed-window' });
     d2.do(async () => void b.push('e2'), { group: 'E', groupLimit: 1, groupWindow: 1000, groupAlgorithm: 'fixed-window' });
-    await wait(20);
+    await until(() => b.length >= 1);
+    await wait(20); // e2 had its chance to be (wrongly) admitted
     expect(b).toEqual(['e1']);
   });
 
@@ -496,11 +511,10 @@ describe('rateLimitedDoer — two-tier (global + per-group) limiting', () => {
     const ran: string[] = [];
     const d = rateLimitedDoer({ limit: 100, window: 1000, algorithm: 'token-bucket', groupLimit: 5, store, retryFloor: 5, onError: (e) => errs.push(e) });
     d.do(async () => void ran.push('a'), { group: 'A' });
-    await wait(15);
-    expect(errs.length).toBeGreaterThanOrEqual(1);
+    await until(() => errs.length >= 1);
     expect(ran).toHaveLength(0);
     fail = false;
-    await wait(25);
+    await until(() => ran.length >= 1);
     expect(ran).toEqual(['a']); // group store recovered → admitted
   });
 
@@ -523,8 +537,7 @@ describe('rateLimitedDoer — sustained-backlog watch', () => {
     const d = rateLimitedDoer({ limit: 5, window: 100, algorithm: 'token-bucket', onBacklog: (i) => seen.push(i), backlogAfterMs: 20, backlogEveryMs: 15 });
     for (let i = 0; i < 12; i++) {d.do(async () => {});}
 
-    await wait(60);
-    expect(seen.length).toBeGreaterThanOrEqual(1);
+    await until(() => seen.length >= 1);
     expect(seen[0]!.pending).toBeGreaterThan(0); // tasks waiting on the rate limit
     expect(seen[0]!.nonEmptyForMs).toBeGreaterThanOrEqual(15);
 
@@ -536,7 +549,7 @@ describe('rateLimitedDoer — sustained-backlog watch', () => {
     const d = rateLimitedDoer({ limit: 1, window: 60, algorithm: 'token-bucket', onBacklog: () => { fired += 1; throw new Error('observer boom'); }, backlogAfterMs: 15 });
     for (let i = 0; i < 4; i++) {d.do(async () => {});}
 
-    await wait(35);
+    await until(() => fired >= 1);
     expect(fired).toBeGreaterThanOrEqual(1); // fired once despite throwing; no backlogEveryMs → no repeat
     await d.done(); // still drains cleanly
   });
