@@ -84,7 +84,8 @@ describe('caller — caching', () => {
   });
 
   it('stale-while-revalidate returns stale immediately and refreshes in the background', async () => {
-    const c = mk().caller('getUser', { cache: { ttl: 30, staleWhileRevalidate: 1000 } });
+    // a wide SWR window: the stale read must land inside it, and a busy machine can stall for a second
+    const c = mk().caller('getUser', { cache: { ttl: 30, staleWhileRevalidate: 60_000 } });
     const r1 = await c.call({ id: 'x' }); // n=1
     await wait(50); // now stale (past ttl, within SWR)
     const r2 = await c.call({ id: 'x' });

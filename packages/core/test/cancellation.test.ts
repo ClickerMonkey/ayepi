@@ -18,13 +18,13 @@ const api = spec({
 
 const app = server(api, [
   implement(api).handlers({
+    // settles only on abort: no completion timer the abort could lose a race to on a busy machine
     slow: ({ signal }) =>
       new Promise((resolve) => {
         signal.addEventListener('abort', () => {
           serverSawAbort = true;
           resolve({ done: false });
         });
-        setTimeout(() => resolve({ done: true }), 2000);
       }),
     slowStream: async function* ({ data, signal }) {
       for (let i = 0; i < data.n; i++) {

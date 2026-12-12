@@ -3,7 +3,7 @@
  * controllable fake `WebSocket`: lazy connect, heartbeat ping/pong interception,
  * resubscribe after reconnect, and failing in-flight calls on disconnect.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 import { spec, endpoint, implement, server, client, wsTransport, type WebSocketLike, type WsMessageEvent, type WsConn } from '../src/index';
 
@@ -168,13 +168,23 @@ describe('wsTransport', () => {
   });
 
   it('intercepts heartbeat pong frames (never delivered to the client)', async () => {
-    const { transport, sdk } = makeClient({ heartbeat: { interval: 10, timeout: 500 } });
+    let pings = 0;
+    class CountingWS extends FakeWS {
+      send(data: string) {
+        if (data.includes('"ping"')) {pings++;}
+        super.send(data);
+      }
+    }
+    const { transport, sdk } = makeClient({ WebSocket: CountingWS, heartbeat: { interval: 10, timeout: 500 } });
     transport.connect();
     await tick();
     // a normal call still works while heartbeats flow in the background
     const res = await sdk.call('echo', { msg: 'beat' }, { transport: 'ws' });
     expect(res.echoed).toBe('beat');
-    await new Promise((r) => setTimeout(r, 30)); // a couple of ping/pong cycles
+    // a couple of ping/pong cycles: the server pongs synchronously, so only a second ping's pong finds the first
+    // ping's deadline pending (and clears it). Each ping's timer is re-armed by the last, so wait for the pings
+    // rather than a fixed span a busy machine can outlast after just one.
+    await vi.waitFor(() => { expect(pings).toBeGreaterThanOrEqual(2); }, { timeout: 5000, interval: 5 });
     expect(transport.state).toBe('open');
     transport.close();
   });

@@ -161,7 +161,7 @@ describe('client item-stream cancellation', () => {
     const ac = new AbortController();
     const slowUp = async function* () {
       yield { v: 1 };
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise(() => {}); // never sends more: the call can only end by the abort, however late it lands
       yield { v: 2 };
     };
     const p = sdk.call('upOnly', undefined, { transport: 'ws', stream: slowUp(), signal: ac.signal });

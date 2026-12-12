@@ -126,9 +126,9 @@ describe('wsTransport heartbeat internals', () => {
     // interval 5ms, timeout 1000ms: deadline stays pending across pings
     const t = wsTransport('ws://x', { WebSocket: CountWS, heartbeat: { interval: 5, timeout: 1000 } });
     t.connect();
-    await tick();
-    await new Promise((r) => setTimeout(r, 30)); // several ping intervals
-    expect(pinged.length).toBeGreaterThanOrEqual(2);
+    // each ping's interval timer is re-armed when the last one fires: wait for the pings, not a fixed span a busy
+    // machine can outlast before the second is even scheduled
+    await vi.waitFor(() => { expect(pinged.length).toBeGreaterThanOrEqual(2); }, { timeout: 5000, interval: 5 });
     t.close();
   });
 
@@ -147,9 +147,8 @@ describe('wsTransport heartbeat internals', () => {
     }
     const t = wsTransport('ws://x', { WebSocket: NoPongWS, heartbeat: { interval: 5, timeout: 5 }, backoff: { initial: 1000, jitter: false } });
     t.connect();
-    await tick();
-    await new Promise((r) => setTimeout(r, 25)); // ping fires, no pong, deadline elapses → sock.close()
-    expect(closed).toBeGreaterThan(0);
+    // open → ping (interval) → deadline (armed at the ping) → sock.close(): a chain of timers, so wait for the close
+    await vi.waitFor(() => { expect(closed).toBeGreaterThan(0); }, { timeout: 5000, interval: 5 });
     t.close();
   });
 });

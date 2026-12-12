@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { unlimitedDoer, balancedDoer, priorityDoer, ageDoer, doWith, type DoerTaskOptions, type BacklogInfo } from '../src/doer';
 
 const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
@@ -243,8 +243,8 @@ describe('bounded doer — sustained-backlog watch', () => {
     const h = controllable();
     d.do(h.make('a'));
     d.do(h.make('b'));
-    await wait(55); // ~fires at 15, 30, 45
-    expect(seen.length).toBeGreaterThanOrEqual(2);
+    // fires at ~15, then re-arms for ~30: the second timer only exists once the first fired, so wait for it
+    await vi.waitFor(() => { expect(seen.length).toBeGreaterThanOrEqual(2); }, { timeout: 5000, interval: 5 });
     h.release('a'); await tick();
     h.release('b'); await d.done();
   });

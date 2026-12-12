@@ -242,8 +242,17 @@ describe('connectivity events', () => {
     clientEvents.length = 0;
     callerEvents.length = 0;
 
+    // the reconnect is a timer chain (backoff, then the new socket's open), so wait for it to land
+    const reconnected = new Promise<void>((resolve) => {
+      const off = sdk.connection.subscribe((s) => {
+        if (s === 'online') {
+          off();
+          resolve();
+        }
+      });
+    });
     FakeWS.last!.drop();
-    await wait(25); // reconnect
+    await reconnected;
 
     expect(clientEvents).toEqual(['offline', 'online']);
     expect(callerEvents).toEqual(['offline', 'online']);
@@ -260,8 +269,17 @@ describe('connectivity events', () => {
     const n = seen.length;
     expect(n).toBeGreaterThan(0);
     off();
+    // a second listener tells when the reconnect churn is over, so the check below can't pass just by being early
+    const reopened = new Promise<void>((resolve) => {
+      const stop = transport.onState((s) => {
+        if (s === 'open') {
+          stop();
+          resolve();
+        }
+      });
+    });
     FakeWS.last!.drop();
-    await wait(25); // reconnect churn — must not reach the unsubscribed listener
+    await reopened; // closed → connecting → open — none of it may reach the unsubscribed listener
     expect(seen.length).toBe(n);
     transport.close();
   });
