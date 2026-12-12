@@ -25,6 +25,7 @@ beforeAll(async () => {
     container = await new GenericContainer('redis:7-alpine').withExposedPorts(6379).start();
     url = `redis://${container.getHost()}:${container.getMappedPort(6379)}`;
   } catch (err) {
+    if (process.env.AYEPI_REQUIRE_DOCKER) {throw err;} // CI: no Docker is a failure, never a silent skip
     console.warn('[rate integration] Docker not available — skipping:', (err as Error).message);
   }
 });

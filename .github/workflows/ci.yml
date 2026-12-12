@@ -10,6 +10,11 @@ name: CI
 # Containers: GitHub `services:` need a Linux runner, so the Postgres job starts its own container with `docker run`
 # (named and port-mapped per run, removed in an always() step). The Redis and LocalStack suites start theirs through
 # testcontainers (random host ports, removed by the suite and testcontainers' reaper).
+#
+# Docker: each container job first runs scripts/ci-docker-engine.sh, which starts Docker Desktop if it isn't running
+# (after a reboot the runner's logon task comes back, Docker Desktop only if it starts at sign-in) and waits for the
+# engine, failing with a clear error when it never answers. AYEPI_REQUIRE_DOCKER makes the testcontainers suites fail
+# instead of skipping when Docker is missing, so a job without Docker can't pass on skipped tests.
 on:
   push:
     branches: [main]
@@ -108,8 +113,12 @@ jobs:
   redis-integration:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 30
+    env:
+      AYEPI_REQUIRE_DOCKER: '1'
     steps:
       - uses: actions/checkout@v7
+      - name: Docker engine
+        run: bash scripts/ci-docker-engine.sh
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
       - run: pnpm --filter @ayepi/work build
@@ -121,8 +130,12 @@ jobs:
   localstack-integration:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 30
+    env:
+      AYEPI_REQUIRE_DOCKER: '1'
     steps:
       - uses: actions/checkout@v7
+      - name: Docker engine
+        run: bash scripts/ci-docker-engine.sh
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @ayepi/core build
       - run: pnpm --filter @ayepi/work build
@@ -138,6 +151,8 @@ jobs:
       PG_CONTAINER: ayepi-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
+      - name: Docker engine
+        run: bash scripts/ci-docker-engine.sh
       - run: pnpm install --frozen-lockfile
       - name: Start Postgres 16
         run: |

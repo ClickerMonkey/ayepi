@@ -29,6 +29,7 @@ beforeAll(async () => {
     await s3.send(new CreateBucketCommand({ Bucket: BUCKET }));
     queueUrl = (await sqs.send(new CreateQueueCommand({ QueueName: 'ayepi-test' }))).QueueUrl!;
   } catch (err) {
+    if (process.env.AYEPI_REQUIRE_DOCKER) {throw err;} // CI: no Docker is a failure, never a silent skip
     console.warn('[aws integration] Docker/LocalStack not available — skipping:', (err as Error).message);
   }
 });
