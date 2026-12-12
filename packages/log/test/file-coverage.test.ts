@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +6,6 @@ import { fileTransport, type FsLike } from '../src/file';
 import type { LogRecord } from '../src/index';
 
 const rec = (msg: string): LogRecord => ({ tms: 't', level: 'info', msg });
-const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
 let dir: string;
 beforeEach(() => {
@@ -77,24 +76,58 @@ describe('fileTransport real-fs rotation', () => {
 });
 
 describe('fileTransport flush scheduling and buffering', () => {
+  // The timer tests drive the flush clock with fake timers and an in-memory fs, so they never race
+  // the real clock or real disk I/O (a busy CI runner can take far longer than a few ms for either).
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An in-memory fs that records each append; `nextAppend()` settles when the next one lands. */
+  function recordingFs() {
+    const appends: string[] = [];
+    let waiters: (() => void)[] = [];
+    const fs: FsLike = {
+      exists: async () => false,
+      stat: async () => ({ size: 0 }),
+      mkdir: async () => {},
+      appendFile: async (_p, d) => {
+        appends.push(d);
+        const ws = waiters;
+        waiters = [];
+        for (const w of ws) {w();}
+      },
+      rename: async () => {},
+      unlink: async () => {},
+    };
+    const nextAppend = (): Promise<void> => new Promise((r) => { waiters.push(r); });
+    return { fs, appends, nextAppend };
+  }
+
   it('flushes on the timer without an explicit close (scheduleFlush path)', async () => {
-    const path = join(dir, 'app.log');
-    const t = fileTransport({ path, flushInterval: 5 });
+    vi.useFakeTimers();
+    const m = recordingFs();
+    const t = fileTransport({ path: 'app.log', fs: m.fs, flushInterval: 5 });
+    const landed = m.nextAppend();
     t.write(rec('timed'), '');
-    // wait for the scheduled timer to fire
-    await new Promise((r) => setTimeout(r, 30));
-    expect(existsSync(path)).toBe(true);
-    expect(readFileSync(path, 'utf8')).toContain('timed');
-    await t.close!();
+    await vi.advanceTimersByTimeAsync(4);
+    expect(m.appends).toEqual([]); // nothing before the interval
+    await vi.advanceTimersByTimeAsync(1); // the scheduled timer fires → flush
+    await landed;
+    expect(m.appends).toHaveLength(1);
+    expect(m.appends[0]).toContain('timed');
+    await t.close!(); // the timer already drained the buffer: nothing more to append
+    expect(m.appends).toHaveLength(1);
   });
 
   it('flushes immediately once maxBufferBytes is reached', async () => {
-    const path = join(dir, 'app.log');
-    const t = fileTransport({ path, maxBufferBytes: 1, flushInterval: 100000 });
-    t.write(rec('big'), ''); // line bytes >= 1 → immediate void flush()
-    await tick();
-    await tick();
-    expect(existsSync(path)).toBe(true);
+    vi.useFakeTimers();
+    const m = recordingFs();
+    const t = fileTransport({ path: 'app.log', fs: m.fs, maxBufferBytes: 1, flushInterval: 100000 });
+    const landed = m.nextAppend();
+    t.write(rec('big'), ''); // line bytes >= 1 → immediate void flush(), no timer involved
+    await landed; // the fake clock never moved, so this append can only be the immediate flush
+    expect(m.appends).toHaveLength(1);
+    expect(m.appends[0]).toContain('big');
     await t.close!();
   });
 
@@ -133,12 +166,14 @@ describe('fileTransport flush scheduling and buffering', () => {
       rename: async () => {},
       unlink: async () => {},
     };
+    vi.useFakeTimers();
     const t = fileTransport({ path, fs, flushInterval: 5, maxBufferBytes: 1 });
     t.write(rec('first'), '');  // triggers immediate flush (held open)
-    await tick();
+    await vi.advanceTimersByTimeAsync(0); // let that flush reach the held append
+    expect(appendCalls).toBe(1);
     t.write(rec('second'), ''); // buffered while flushing=true
     resolveAppend!();           // let the first flush finish → finally re-schedules
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.advanceTimersByTimeAsync(5); // the re-scheduled timer fires → second flush
     expect(appendCalls).toBe(2);
     await t.close!();
   });

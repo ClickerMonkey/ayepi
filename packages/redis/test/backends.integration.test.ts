@@ -9,6 +9,7 @@ import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import Redis from 'ioredis';
 import { redisStore, redisCache, redisPubSub, type RedisCommandClient, type RedisLike } from '../src/index';
 import type { CacheEntry } from '@ayepi/cache';
+import { record, within } from './settle';
 
 let container: StartedTestContainer | null = null;
 const conns: Redis[] = [];
@@ -18,13 +19,13 @@ const client = () => {
   conns.push(c);
   return c;
 };
-const wait = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 
 beforeAll(async () => {
   try {
     container = await new GenericContainer('redis:7-alpine').withExposedPorts(6379).start();
     url = `redis://${container.getHost()}:${container.getMappedPort(6379)}`;
   } catch (err) {
+    if (process.env.AYEPI_REQUIRE_DOCKER) {throw err;} // CI: no Docker is a failure, never a silent skip
     console.warn('[redis integration] Docker not available — skipping:', (err as Error).message);
   }
 });
@@ -78,11 +79,10 @@ describe('redis backends over real Redis', () => {
     if (!container) {return ctx.skip();}
     const a = redisPubSub(client() as unknown as RedisLike, { channel: 'work', subscriber: client() as unknown as RedisLike });
     const b = redisPubSub(client() as unknown as RedisLike, { channel: 'work', subscriber: client() as unknown as RedisLike });
-    const got: string[] = [];
-    b.subscribe((m) => got.push(m));
-    await wait();
+    const { got, heard } = record((l) => b.subscribe(l));
+    await within(b.listening, 'b to subscribe'); // Redis confirmed SUBSCRIBE: a publish from now on reaches b
     await a.publish('ping');
-    await wait();
+    await within(heard, 'the message on b');
     expect(got).toEqual(['ping']);
   });
 });
@@ -101,11 +101,10 @@ describe('redisStore prefixes and redisPubSub listening over real Redis', () => 
     if (!container) {return ctx.skip();}
     const a = redisPubSub(client() as unknown as RedisLike, { channel: 'listening' });
     const b = redisPubSub(client() as unknown as RedisLike, { channel: 'listening' });
-    const heard: string[] = [];
-    a.subscribe((m) => heard.push(m));
-    await a.listening;
+    const { got, heard } = record((l) => a.subscribe(l));
+    await within(a.listening, 'a to subscribe');
     await b.publish('first');
-    await wait();
-    expect(heard).toEqual(['first']);
+    await within(heard, 'the message on a');
+    expect(got).toEqual(['first']);
   });
 });
