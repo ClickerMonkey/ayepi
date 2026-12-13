@@ -31,8 +31,8 @@ import { OpenCalls, REVERSE_ID, disconnectedFrame } from './ws-calls';
 /* ---- defaults ---- */
 /** Reconnect backoff defaults: 500ms → … → 30s, doubling, with jitter. */
 const DEFAULT_BACKOFF = { initial: 500, max: 30_000, factor: 2, jitter: true } as const;
-/** Heartbeat defaults: ping every 30s, expect a pong within 10s. */
-const DEFAULT_HEARTBEAT = { interval: 30_000, timeout: 10_000 } as const;
+/** Heartbeat defaults: ping every 30s, expect a pong within 10s; a deadline over 1s late waits 2s more. */
+const DEFAULT_HEARTBEAT = { interval: 30_000, timeout: 10_000, slack: 1_000, grace: 2_000 } as const;
 
 /** A message-ish event from a `WebSocket` (only `data` is read). */
 export interface WsMessageEvent {
@@ -74,6 +74,14 @@ export interface HeartbeatOptions {
   readonly interval?: number;
   /** How long to wait for `{ pong: true }` before force-reconnecting (default 10 000 ms). */
   readonly timeout?: number;
+  /**
+   * How late the pong deadline may fire before it is taken as a held event loop (default 1 000 ms). Timers run before
+   * queued socket reads, so after a hold (a GC pause, a long task, a busy machine) a pong that arrived meanwhile may
+   * still be unread when the deadline fires.
+   */
+  readonly slack?: number;
+  /** How long a late pong deadline waits more, so a queued pong is read, before force-reconnecting (default 2 000 ms). */
+  readonly grace?: number;
 }
 
 /** Options for {@link wsTransport}. */
@@ -180,8 +188,19 @@ export function wsTransport(url: string | (() => string), opts: WsTransportOptio
       if (state !== 'open' || !sock) {return;}
       sock.send(JSON.stringify({ ping: true }));
       if (hbDeadline) {clearTimeout(hbDeadline);}
-      hbDeadline = setTimeout(() => sock?.close(), hb.timeout); // no pong → drop, triggers reconnect
+      armDeadline(hb.timeout, hb.slack, hb.grace);
     }, hb.interval);
+  }
+  /** Drop the socket when no pong is read within `ms`; a deadline over `slack` late (a held loop) waits `grace` more. */
+  function armDeadline(ms: number, slack: number, grace: number): void {
+    const due = Date.now() + ms;
+    hbDeadline = setTimeout(() => {
+      if (Date.now() - due > slack) {
+        armDeadline(grace, slack, grace); // the loop was held: let the reads queued behind this timer run first
+        return;
+      }
+      sock?.close(); // no pong → drop, triggers reconnect
+    }, ms);
   }
 
   function onMessage(raw: string): void {

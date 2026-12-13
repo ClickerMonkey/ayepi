@@ -430,8 +430,17 @@ interface BackoffOptions {
 interface HeartbeatOptions {
   readonly interval?: number  // ms between { ping: true } (default 30_000)
   readonly timeout?: number   // ms to await { pong: true } before force-reconnect (default 10_000)
+  readonly slack?: number     // a pong deadline this late (ms) means a held event loop (default 1_000)
+  readonly grace?: number     // ms a late deadline waits more before force-reconnect (default 2_000)
 }
 ```
+
+**Heartbeat and a held event loop.** Timers run before queued socket reads, so after the event loop was held (a GC
+pause, a long synchronous task, a busy machine or a backgrounded tab) the pong deadline can fire while the pong that
+arrived during the hold is still unread. A deadline that fires more than `slack` ms late is therefore not trusted:
+it waits `grace` ms more, the queued reads run, and the socket is dropped only if no pong has been read by then (a
+deadline that is late again waits again). A deadline on time, or late by no more than `slack`, drops a silent socket
+at once.
 
 `WebSocketCtor` is `new (url, protocols?) => WebSocketLike`; `WebSocketLike.addEventListener` has one overload per
 event (`open`, `message`, `close`, `error`), so the browser `WebSocket` and the `ws` package's class both fit it

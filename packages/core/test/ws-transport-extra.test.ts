@@ -153,6 +153,110 @@ describe('wsTransport heartbeat internals', () => {
   });
 });
 
+describe('wsTransport heartbeat after a held event loop', () => {
+  /** A socket that opens on the first timer tick, never answers pings itself, and counts pings and closes. */
+  class SilentWS implements WebSocketLike {
+    static last: SilentWS | null = null;
+    private readonly listeners = new Map<string, ((ev: WsMessageEvent) => void)[]>();
+    pings = 0;
+    closed = 0;
+    constructor() {
+      SilentWS.last = this;
+      setTimeout(() => this.fire('open', {}), 0);
+    }
+    addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: WsMessageEvent) => void) {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+    }
+    fire(type: string, ev: WsMessageEvent) {
+      for (const l of this.listeners.get(type) ?? []) {l(ev);}
+    }
+    send(data: string) {
+      if (data.includes('"ping"')) {this.pings++;}
+    }
+    close() {
+      this.closed++;
+      this.fire('close', {});
+    }
+  }
+
+  /** Fake timers plus a `hold(ms)` that makes the next timer fire that much late (Date.now runs ahead of the timers). */
+  function heldLoop(): { hold(ms: number): void; restore(): void } {
+    vi.useFakeTimers();
+    const fakeNow = Date.now.bind(Date);
+    let held = 0;
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow() + held);
+    return {
+      hold: (ms) => void (held += ms),
+      restore: () => {
+        spy.mockRestore();
+        vi.useRealTimers();
+      },
+    };
+  }
+
+  it('a late pong deadline waits the grace, so a pong queued behind it keeps the socket', () => {
+    const loop = heldLoop();
+    try {
+      const t = wsTransport('ws://x', { WebSocket: SilentWS, heartbeat: { interval: 10_000, timeout: 50 }, backoff: { initial: 10_000, jitter: false } });
+      t.connect();
+      vi.advanceTimersByTime(0);
+      expect(t.state).toBe('open');
+      const ws = SilentWS.last!;
+      vi.advanceTimersByTime(10_000);
+      expect(ws.pings).toBe(1);
+      loop.hold(5_000); // the loop is held: the pong arrives meanwhile, read only after the timer that runs late
+      vi.advanceTimersByTime(50);
+      expect(ws.closed).toBe(0); // deferred, not dropped
+      ws.fire('message', { data: JSON.stringify({ pong: true }) }); // the queued read runs
+      vi.advanceTimersByTime(2_000); // default grace passes (the next ping is not due yet)
+      expect(ws.closed).toBe(0);
+      expect(t.state).toBe('open');
+      t.close();
+    } finally {
+      loop.restore();
+    }
+  });
+
+  it('a late pong deadline still drops a silent socket once the grace passes', () => {
+    const loop = heldLoop();
+    try {
+      const t = wsTransport('ws://x', { WebSocket: SilentWS, heartbeat: { interval: 100, timeout: 50, slack: 20, grace: 30 }, backoff: { initial: 10_000, jitter: false } });
+      t.connect();
+      vi.advanceTimersByTime(0);
+      const ws = SilentWS.last!;
+      vi.advanceTimersByTime(100);
+      loop.hold(25); // late by more than the 20 ms slack
+      vi.advanceTimersByTime(50);
+      expect(ws.closed).toBe(0);
+      vi.advanceTimersByTime(29);
+      expect(ws.closed).toBe(0);
+      vi.advanceTimersByTime(1); // the grace passed with no pong read
+      expect(ws.closed).toBe(1);
+      expect(t.state).toBe('connecting');
+      t.close();
+    } finally {
+      loop.restore();
+    }
+  });
+
+  it('a pong deadline late by no more than the slack drops a silent socket at once', () => {
+    const loop = heldLoop();
+    try {
+      const t = wsTransport('ws://x', { WebSocket: SilentWS, heartbeat: { interval: 100, timeout: 50, slack: 20 }, backoff: { initial: 10_000, jitter: false } });
+      t.connect();
+      vi.advanceTimersByTime(0);
+      const ws = SilentWS.last!;
+      vi.advanceTimersByTime(100);
+      loop.hold(20);
+      vi.advanceTimersByTime(50);
+      expect(ws.closed).toBe(1);
+      t.close();
+    } finally {
+      loop.restore();
+    }
+  });
+});
+
 describe('wsTransport openCalls terminal frames', () => {
   it('clears an in-flight call on a { $status: 200 } terminal frame (no stale DISCONNECTED on later drop)', async () => {
     const t = wsTransport('ws://x', { WebSocket: FakeWS, heartbeat: false, backoff: { initial: 5, jitter: false } });
