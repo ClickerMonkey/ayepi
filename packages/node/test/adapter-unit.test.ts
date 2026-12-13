@@ -517,6 +517,74 @@ describe('handleUpgrade heartbeat and closing signal', () => {
     }
   });
 
+  /** A clock that reads the fake time plus `held`: bump `held` to make the next timer fire that much late. */
+  function heldClock(): { clock: () => number; hold(ms: number): void } {
+    let held = 0;
+    return { clock: () => Date.now() + held, hold: (ms) => void (held += ms) };
+  }
+
+  it('a late check (the loop was held) waits the grace for a pong queued behind it before terminating', () => {
+    vi.useFakeTimers();
+    try {
+      const { clock, hold } = heldClock();
+      const { ws, wss, close } = upgrade({ path: '/ws', heartbeat: 100, clock });
+      vi.advanceTimersByTime(100);
+      expect(ws.pings).toBe(1);
+      // the loop is held for 5 s: the pong arrived meanwhile but is read after the timer that ran late
+      hold(5_000);
+      vi.advanceTimersByTime(100);
+      expect(ws.terminated).toBe(false); // deferred, not terminated
+      expect(ws.pings).toBe(1);
+      ws.emit('pong'); // the queued read runs
+      vi.advanceTimersByTime(2_000); // default grace: the verdict finds the pong, and the beat goes on
+      expect(ws.terminated).toBe(false);
+      expect(ws.pings).toBe(2);
+      ws.emit('pong');
+      vi.advanceTimersByTime(100);
+      expect(ws.pings).toBe(3);
+      expect(close).not.toHaveBeenCalled();
+      wss.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a late check still terminates a silent socket once the grace passes', () => {
+    vi.useFakeTimers();
+    try {
+      const { clock, hold } = heldClock();
+      const { ws, wss, close } = upgrade({ path: '/ws', heartbeat: 100, heartbeatSlack: 50, heartbeatGrace: 30, clock });
+      vi.advanceTimersByTime(100);
+      expect(ws.pings).toBe(1);
+      hold(60); // late by more than the 50 ms slack
+      vi.advanceTimersByTime(100);
+      expect(ws.terminated).toBe(false);
+      vi.advanceTimersByTime(29);
+      expect(ws.terminated).toBe(false);
+      vi.advanceTimersByTime(1); // the grace passed with no pong read
+      expect(ws.terminated).toBe(true);
+      expect(close).toHaveBeenCalledTimes(1);
+      wss.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a check late by no more than the slack terminates a silent socket at once', () => {
+    vi.useFakeTimers();
+    try {
+      const { clock, hold } = heldClock();
+      const { ws, wss } = upgrade({ path: '/ws', heartbeat: 100, heartbeatSlack: 50, clock });
+      vi.advanceTimersByTime(100);
+      hold(50);
+      vi.advanceTimersByTime(100);
+      expect(ws.terminated).toBe(true);
+      wss.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('sends no pings without a heartbeat, and aborts the upgrade request signal on close', () => {
     vi.useFakeTimers();
     try {

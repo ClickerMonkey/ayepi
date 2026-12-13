@@ -48,8 +48,12 @@ export interface ServeOptions {
    * upgrades are accepted on any path.
    */
   readonly path?: string;
-  /** WebSocket liveness checks; see {@link UpgradeOptions.heartbeat}. */
+  /** WebSocket liveness checks; see {@link SocketOptions.heartbeat}. */
   readonly heartbeat?: number;
+  /** How late a heartbeat check may run before it is taken as a held event loop; see {@link SocketOptions.heartbeatSlack}. */
+  readonly heartbeatSlack?: number;
+  /** How long a late heartbeat check waits more; see {@link SocketOptions.heartbeatGrace}. */
+  readonly heartbeatGrace?: number;
   /** Called once the server is listening. */
   readonly onListen?: (info: { port: number; hostname: string }) => void;
 }
@@ -60,8 +64,17 @@ export interface SocketOptions {
    * Send a WebSocket protocol ping on every connection this often (ms), and terminate a connection whose pong has
    * not come back by the next ping. A peer that vanished without closing (a crash, a dropped network) is then
    * closed within two intervals, so `app.ws.close` runs and its calls settle. Off when omitted.
+   *
+   * A check that runs late (by more than {@link SocketOptions.heartbeatSlack}) means the event loop was held (a GC
+   * pause, a busy machine). Timers run before queued socket reads, so a pong that arrived during the hold may still
+   * be unread: the verdict waits {@link SocketOptions.heartbeatGrace} more, and the socket is terminated only if no
+   * pong has been read by then.
    */
   readonly heartbeat?: number;
+  /** How late (ms) a heartbeat check may run before it is taken as a held event loop. Default {@link HEARTBEAT_SLACK} (1 000). */
+  readonly heartbeatSlack?: number;
+  /** How long (ms) a late heartbeat check waits more, so queued pongs are read, before it terminates. Default {@link HEARTBEAT_GRACE} (2 000). */
+  readonly heartbeatGrace?: number;
   /**
    * When to close a socket, in ms since the epoch, read from its upgrade `Request`: typically just before the
    * credential it opened with expires. The socket is closed with code {@link EXPIRED_CLOSE_CODE}, and a client whose
@@ -69,7 +82,7 @@ export interface SocketOptions {
    * socket open. Off when omitted.
    */
   readonly closeAt?: (req: Request) => number | undefined;
-  /** The clock `closeAt` is measured against (ms since the epoch). Default `Date.now`. */
+  /** The clock `closeAt` and heartbeat lateness are measured against (ms since the epoch). Default `Date.now`. */
   readonly clock?: () => number;
   /**
    * The largest message a socket may send, in bytes; a bigger one closes the socket (code 1009). Default `ws`'s
@@ -92,6 +105,11 @@ export interface UpgradeOptions extends SocketOptions {
 
 /** The close code a socket gets when its {@link SocketOptions.closeAt} time comes. */
 export const EXPIRED_CLOSE_CODE = 4001;
+
+/** Default {@link SocketOptions.heartbeatSlack}: a heartbeat check this late (ms) means the event loop was held. */
+export const HEARTBEAT_SLACK = 1_000;
+/** Default {@link SocketOptions.heartbeatGrace}: how long (ms) a late heartbeat check waits more before terminating. */
+export const HEARTBEAT_GRACE = 2_000;
 
 /** One ayepi app's WebSocket side: hand it upgrades, and close its {@link WebSocketServer} to stop. */
 export interface UpgradeHandler {
@@ -273,7 +291,7 @@ export function handleUpgrade(app: AnyApp, server: http.Server, options?: string
  * {@link routeUpgrades} or an `upgrade` listener of your own.
  */
 export function upgradeHandler(app: AnyApp, options: SocketOptions = {}): UpgradeHandler {
-  const { heartbeat, closeAt, clock = Date.now, maxPayload, admit } = options;
+  const { heartbeat, heartbeatSlack = HEARTBEAT_SLACK, heartbeatGrace = HEARTBEAT_GRACE, closeAt, clock = Date.now, maxPayload, admit } = options;
   const sockets = new WebSocketServer({ noServer: true, ...(maxPayload === undefined ? {} : { maxPayload }) });
   const open = new WeakMap<WsConn, WebSocket>();
   return {
@@ -286,7 +304,7 @@ export function upgradeHandler(app: AnyApp, options: SocketOptions = {}): Upgrad
           if (ws.readyState === ws.OPEN) {ws.send(frame);}
         }, request);
         open.set(conn, ws);
-        const stopBeat = heartbeat === undefined ? () => {} : beat(ws, heartbeat);
+        const stopBeat = heartbeat === undefined ? () => {} : beat(ws, heartbeat, heartbeatSlack, heartbeatGrace, clock);
         const stopExpiry = closeAt === undefined ? () => {} : expire(ws, closeAt(request), clock);
         const close = () => {
           stopBeat();
@@ -346,21 +364,35 @@ function expire(ws: WebSocket, at: number | undefined, clock: () => number): () 
   return () => clearTimeout(timer);
 }
 
-/** Ping `ws` every `interval` ms and terminate it when a pong is missed. Returns the stop function. */
-function beat(ws: WebSocket, interval: number): () => void {
+/**
+ * Ping `ws` every `interval` ms and terminate it when a pong is missed. A check that runs more than `slack` ms late
+ * (the loop was held, so a pong may be queued unread) waits `grace` ms more before its verdict. Returns the stop function.
+ */
+function beat(ws: WebSocket, interval: number, slack: number, grace: number, clock: () => number): () => void {
   let alive = true;
   ws.on('pong', () => {
     alive = true;
   });
-  const timer = setInterval(() => {
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = (ms: number): void => {
+    const due = clock() + ms;
+    timer = setTimeout(() => check(clock() - due), ms);
+  };
+  const check = (late: number): void => {
     if (!alive) {
+      if (late > slack) {
+        arm(grace); // the loop was held: let the reads queued behind this timer run first
+        return;
+      }
       ws.terminate();
       return;
     }
     alive = false;
     ws.ping();
-  }, interval);
-  return () => clearInterval(timer);
+    arm(interval);
+  };
+  arm(interval);
+  return () => clearTimeout(timer);
 }
 
 /**
@@ -377,7 +409,12 @@ function beat(ws: WebSocket, interval: number): () => void {
  */
 export function serve(app: AnyApp, opts: ServeOptions): () => Promise<void> {
   const server = http.createServer(createRequestListener(app));
-  const wss = handleUpgrade(app, server, { path: opts.path, heartbeat: opts.heartbeat });
+  const wss = handleUpgrade(app, server, {
+    path: opts.path,
+    heartbeat: opts.heartbeat,
+    heartbeatSlack: opts.heartbeatSlack,
+    heartbeatGrace: opts.heartbeatGrace,
+  });
   const hostname = opts.hostname ?? '0.0.0.0';
   server.listen(opts.port, hostname, () => {
     const addr = server.address();

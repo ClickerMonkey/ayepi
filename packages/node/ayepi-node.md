@@ -72,6 +72,10 @@ interface ServeOptions {
   readonly path?: string;
   /** WebSocket liveness checks: ping every this many ms, terminate on a missed pong (off when omitted). */
   readonly heartbeat?: number;
+  /** A heartbeat check this late (ms) means the event loop was held (default 1_000). */
+  readonly heartbeatSlack?: number;
+  /** How long a late heartbeat check waits more before terminating (ms, default 2_000). */
+  readonly heartbeatGrace?: number;
   /** Called once the server is listening. */
   readonly onListen?: (info: { port: number; hostname: string }) => void;
 }
@@ -82,8 +86,22 @@ interface ServeOptions {
 | `port`     | `number`                                              | yes      | —                    | Pass `0` to let the OS pick a free port; read the real port from `onListen`. |
 | `hostname` | `string`                                              | no       | `'0.0.0.0'`          | The interface to bind. `'127.0.0.1'` for localhost-only. |
 | `path`     | `string`                                              | no       | (any path)           | When set, only WebSocket upgrades on this exact pathname are accepted; others have their socket destroyed. Does **not** affect HTTP routing. |
-| `heartbeat` | `number` (ms)                                       | no       | (off)                | Send a WebSocket protocol ping on every connection this often; a connection whose pong has not come back by the next ping is terminated, so `app.ws.close` runs and its calls settle. Catches peers that vanished without closing. |
+| `heartbeat` | `number` (ms)                                       | no       | (off)                | Send a WebSocket protocol ping on every connection this often; a connection whose pong has not come back by the next ping is terminated, so `app.ws.close` runs and its calls settle. Catches peers that vanished without closing. A check that runs late is held back; see [Heartbeat and a held event loop](#heartbeat-and-a-held-event-loop). |
+| `heartbeatSlack` | `number` (ms)                                  | no       | `1_000` (`HEARTBEAT_SLACK`) | How late a heartbeat check may run before it is taken as a held event loop. |
+| `heartbeatGrace` | `number` (ms)                                  | no       | `2_000` (`HEARTBEAT_GRACE`) | How long a late check waits more, so a queued pong is read, before it terminates a socket that sent none. |
 | `onListen` | `(info: { port: number; hostname: string }) => void` | no       | —                    | Fires once the server is listening. `info.port` is the **actual** bound port (resolved from `server.address()`), which matters when `port: 0`. `info.hostname` echoes the bound hostname. |
+
+### Heartbeat and a held event loop
+
+Each heartbeat check pings the socket and, at the next check, terminates it if no pong was read. Node runs due
+timers before it reads sockets, so after the event loop was held (a GC pause, a long synchronous task, a busy
+machine) a check can run while the pong that arrived during the hold is still queued unread. A check that runs more
+than `heartbeatSlack` ms after it was due is therefore not trusted: its verdict waits `heartbeatGrace` ms more,
+the queued reads run, and the socket is terminated only if no pong has been read by then (a check that is late
+again waits again). A check on time, or late by no more than the slack, terminates a silent socket at once, so a
+dead peer is closed within two intervals while the loop runs freely. Lateness is measured with `clock`.
+
+The constants `HEARTBEAT_SLACK` (1 000) and `HEARTBEAT_GRACE` (2 000) are exported.
 
 ### `createRequestListener(app)`
 
@@ -125,8 +143,10 @@ interface UpgradeOptions extends SocketOptions {
 
 interface SocketOptions {
   readonly heartbeat?: number;  // ping interval (ms); terminate on a missed pong
+  readonly heartbeatSlack?: number; // a check this late (ms) means a held loop; default 1_000
+  readonly heartbeatGrace?: number; // how long a late check waits more (ms); default 2_000
   readonly closeAt?: (req: Request) => number | undefined; // when to close (ms since the epoch)
-  readonly clock?: () => number; // what closeAt is measured against; default Date.now
+  readonly clock?: () => number; // what closeAt and heartbeat lateness are measured against; default Date.now
   readonly maxPayload?: number; // largest message a socket may send (bytes); default ws's 100 MiB
   readonly admit?: (req: Request) => boolean | Promise<boolean>; // take this upgrade? refused ones get 429
 }
@@ -136,7 +156,8 @@ interface SocketOptions {
   `'upgrade'` event.
 - `path` — when set, only upgrades whose pathname equals `path` are accepted;
   others have their socket destroyed.
-- `heartbeat` — see `ServeOptions.heartbeat`.
+- `heartbeat`, `heartbeatSlack`, `heartbeatGrace` — see `ServeOptions` and
+  [Heartbeat and a held event loop](#heartbeat-and-a-held-event-loop).
 - `closeAt` — read from the upgrade `Request` (headers, `?access_token=`), the time to close
   the socket, typically just before the credential it opened with expires. The socket is
   closed with code `EXPIRED_CLOSE_CODE` (4001); a client created with a URL function
