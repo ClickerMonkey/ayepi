@@ -52,6 +52,24 @@ export function disconnectedFrame(id: string, message: string): string {
   return JSON.stringify({ id, $status: DISCONNECTED_STATUS, $code: 'DISCONNECTED', $error: message });
 }
 
+/**
+ * The close code of a socket refused for its credentials: the server took the upgrade and closed it at once, before
+ * reading any frame (a browser cannot read the status of a refused upgrade, only a close code). The client signs in
+ * again (its `unauthorized` hook) and reconnects; the frames it sent on that socket go out again on the next one.
+ */
+export const UNAUTHORIZED_CLOSE_CODE = 4401;
+/** The close code of a socket whose credentials are valid but may not open it; nothing is retried. */
+export const FORBIDDEN_CLOSE_CODE = 4403;
+
+/**
+ * The error frame that settles call `id` locally when its socket was refused ({@link UNAUTHORIZED_CLOSE_CODE} → 401
+ * `UNAUTHORIZED`, {@link FORBIDDEN_CLOSE_CODE} → 403 `FORBIDDEN`). It carries `$final: true`: the sign-in recovery
+ * already ran for it, so the client lets it through instead of recovering again.
+ */
+export function refusedFrame(id: string, status: 401 | 403, message: string): string {
+  return JSON.stringify({ id, $status: status, $code: status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', $error: message, $final: true });
+}
+
 /** Whether `frame` ends a call: a response (it carries `$status`) or the `end` of an item stream. */
 export function isTerminal(frame: WsFrame): boolean {
   return '$status' in frame || frame.end === true;
@@ -64,6 +82,11 @@ export class OpenCalls {
   /** Track a call that was just sent. */
   add(id: string): void {
     this.#ids.add(id);
+  }
+
+  /** Stop tracking a call without settling it (it is held to be sent again). */
+  forget(id: string): void {
+    this.#ids.delete(id);
   }
 
   /** Untrack the call an inbound frame belongs to when that frame is terminal. */

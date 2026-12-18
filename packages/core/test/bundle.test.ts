@@ -60,7 +60,8 @@ describe('ayepi/client bundle', () => {
     const bytes = Buffer.byteLength(result.outputFiles[0]!.text);
     const gz = gzipSync(result.outputFiles[0]!.text).length;
     // a guardrail, not a target — bumps that balloon the client bundle should be deliberate
-    // (9 KiB covers serving a spec back over the socket, `ClientOptions.serve`)
-    expect(gz, `client bundle: ${bytes}B raw / ${gz}B gzip`).toBeLessThan(9 * 1024);
+    // (9.5 KiB covers serving a spec back over the socket, `ClientOptions.serve`, and signing in again when a socket
+    // is refused for its credentials)
+    expect(gz, `client bundle: ${bytes}B raw / ${gz}B gzip`).toBeLessThan(9.5 * 1024);
   });
 });

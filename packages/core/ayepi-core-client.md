@@ -108,6 +108,9 @@ so callers never see that refusal:
   refusal came before any item.
 - Over ws, the socket still carries the old token, so the hook should `reconnect()` the transport (below) before it
   resolves `true`; the retry then queues for the new socket (use `whileDisconnected: 'queue'`).
+- A **socket** refused for its credentials (close code `4401`, see [Refused sockets](#refused-sockets-4401--4403))
+  runs the same hook, sharing the run with HTTP and ws 401s; a socket that connected before a recovery that has
+  since succeeded skips the hook and just reconnects.
 
 ```ts
 const socket = wsTransport(() => `wss://api.example.dev/ws?access_token=${token.value}`, { whileDisconnected: 'queue' })
@@ -408,11 +411,54 @@ reads that `?access_token=` query param over ws by default (it's on the upgrade 
 `ayepi-auth.md`. Never sign tokens on the client; mint them server-side at login and pass the
 result.
 
+### Refused sockets (4401 / 4403)
+
+A browser can't read the status of a refused upgrade: a `401` looks the same as an unreachable server. So a server
+that checks a socket's credentials takes the upgrade and **closes** it at once with an application close code,
+before reading any frame (`@ayepi/node`'s `authorize` and `closeAt` do this — see `ayepi-node.md`):
+
+| Close code | Constant | The transport |
+| --- | --- | --- |
+| `4401` | `UNAUTHORIZED_CLOSE_CODE` | signs in again, reconnects, sends the refused frames again |
+| `4403` | `FORBIDDEN_CLOSE_CODE` | fails the waiting calls with `403 FORBIDDEN` |
+
+On a **4401**:
+
+1. The frames sent on that socket (calls, their stream chunks) go back to the front of the queue: the server never
+   read them. Subscriptions replay from the subscription map as on any reconnect. (When the socket had already
+   received a frame, the server was answering on it: its in-flight calls fail `DISCONNECTED`, outcome unknown.)
+2. The transport awaits the client's `unauthorized` hook (through `ClientWs.unauthorized`), **one run** shared
+   with every HTTP or ws call refused with 401 meanwhile. Calls sent during it queue, whatever `whileDisconnected`
+   says.
+3. Signed in (`true`): it reconnects with the URL read again (at once; nothing to do when the hook already called
+   `reconnect()`) and sends the queue. The callers never see the refusal.
+4. Not signed in (`false`, a throw, or no hook): every queued call fails with an `ApiError` **401
+   `UNAUTHORIZED`** (message: the close reason, or `'unauthorized'`), the state goes `'closed'`, and the
+   transport waits: the next call, `connect()` or `reconnect()` tries again.
+5. A second 4401 right after a recovery that said `true` (before the next socket received any frame) is final: the
+   calls fail 401 without running the hook again.
+
+On a **4403** the queued calls fail with an `ApiError` **403 `FORBIDDEN`** (message: the close reason, or
+`'forbidden'`), nothing is retried, and the transport waits as after a failed sign-in.
+
+Any other close (or a failed connection attempt) is a drop: backoff, reconnect, queued calls keep waiting.
+
+### Queued calls and `queueTimeout`
+
+Calls sent before the first connection opens are queued; under `whileDisconnected: 'queue'` so are calls sent
+while the socket is down. A queued call waits across failed connection attempts and goes out when a socket opens;
+it fails with status `0` `DISCONNECTED` ("not connected") once it has waited `queueTimeout` ms (default
+`30_000`; `Infinity` waits as long as the transport tries), when `maxRetries` is reached, or on `close()`.
+Under `whileDisconnected: 'fail'` the calls queued before the first connection fail as soon as an attempt fails,
+and calls sent while down after that fail at once. Aborting a queued call takes it out of the queue: it never goes
+out.
+
 ```ts
 interface WsTransportOptions {
   readonly protocols?: string | string[] | (() => string | string[] | undefined)  // value, or resolved per (re)connect
   readonly WebSocket?: WebSocketCtor              // ctor override (defaults to global; pass `ws` in Node)
   readonly whileDisconnected?: 'queue' | 'fail'   // non-sub frames while down (default 'fail' = reject immediately)
+  readonly queueTimeout?: number                  // ms a queued call waits for a socket before it fails 0 DISCONNECTED (default 30_000)
   readonly backoff?: BackoffOptions               // reconnect backoff tuning
   readonly heartbeat?: HeartbeatOptions | false   // heartbeat tuning, or false to disable (default enabled)
   readonly maxRetries?: number                    // give up after N consecutive failed reconnects (default Infinity)
@@ -446,7 +492,8 @@ at once.
 event (`open`, `message`, `close`, `error`), so the browser `WebSocket` and the `ws` package's class both fit it
 without a cast. A socket ends once: on its `close`, or on an `error` before it opened (Node's built-in
 `WebSocket` reports a failed connection attempt with an `error` only); either way the transport schedules a
-reconnect. An `error` on an open socket is only reported to `onError`.
+reconnect. An `error` on an open socket is only reported to `onError`. A `close` event's `code` and `reason`
+(`WsMessageEvent.code` / `.reason`) are read for the refused-socket codes above.
 
 `WsTransport` extends `ClientWs` with explicit lifecycle control:
 
@@ -456,6 +503,15 @@ interface WsTransport extends ClientWs {
   close(): void                // close permanently, stop reconnecting
   reconnect(): void            // drop the socket and reopen now (URL/protocols read again); no-op after close()
   readonly state: WsState      // 'closed' | 'connecting' | 'open'
+}
+
+interface ClientWs {
+  send(frame: string): void
+  onMessage(cb: (frame: string) => void): void
+  onState?(cb: (state: WsState) => void): () => void
+  // the client hands over its sign-in recovery; recover(since) resolves true at once when a recovery succeeded
+  // after `since` (ms since the epoch: when the refused socket read its URL)
+  unauthorized?(recover: (since: number) => Promise<boolean>): void
 }
 ```
 
@@ -484,7 +540,8 @@ rather than queueing them or kicking a reconnect.
 
 ## Exported client symbols
 
-`client`, `wsTransport`, and the types `ApiClient`, `ClientOptions`, `ClientWs`, `Serves`,
+`client`, `wsTransport`, the close codes `UNAUTHORIZED_CLOSE_CODE` (4401) / `FORBIDDEN_CLOSE_CODE` (4403) and
+`DISCONNECTED_STATUS` (0), and the types `ApiClient`, `ClientOptions`, `ClientWs`, `Serves`,
 `GetUrlKeys`, `WsTransport`, `WsTransportOptions`, `WsState`, `BackoffOptions`,
 `HeartbeatOptions`, `WebSocketLike`, `WebSocketCtor`, `WsMessageEvent`. Plus `ApiError` /
 `reject` from errors, and the payload types in `ayepi-core-types.md` (incl. `UploadProgress`,

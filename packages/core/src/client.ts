@@ -143,6 +143,14 @@ export interface ClientWs {
    * Distinct from a `wsTransport`'s singular `onStateChange` construction option.
    */
   onState?(cb: (state: 'closed' | 'connecting' | 'open') => void): () => void;
+  /**
+   * Optional: take the client's sign-in recovery, for a socket the server refuses for its credentials (close code
+   * `UNAUTHORIZED_CLOSE_CODE`). `recover(since)` runs the client's `unauthorized` hook, sharing one run with
+   * every HTTP or ws call refused with 401 at the same moment; it resolves `true` at once when a recovery succeeded
+   * after `since` (ms since the epoch: when the refused socket read its URL), so one refusal never signs in twice.
+   * Resolves `false` when the client has no hook or the hook fails.
+   */
+  unauthorized?(recover: (since: number) => Promise<boolean>): void;
 }
 
 /** Options for {@link client}. */
@@ -274,14 +282,21 @@ export function client<S extends AnySpec>(opts: ClientOptions): ApiClient<S> {
     opts.unauthorized !== undefined && Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
   /** The one `unauthorized` run shared by every call refused while it's pending. */
   let recovering: Promise<boolean> | null = null;
+  /** When the last recovery succeeded (ms since the epoch). */
+  let recoveredAt = -Infinity;
   const recover = (): Promise<boolean> => {
     const hook = opts.unauthorized;
     if (!hook) {return Promise.resolve(false);}
-    recovering ??= hook().catch(() => false).finally(() => {
+    recovering ??= hook().catch(() => false).then((signedIn) => {
+      if (signedIn) {recoveredAt = Date.now();}
+      return signedIn;
+    }).finally(() => {
       recovering = null;
     });
     return recovering;
   };
+  /* a socket refused for its credentials signs in through the same recovery (unless one succeeded since it connected) */
+  opts.ws?.unauthorized?.((since) => (recoveredAt > since ? Promise.resolve(true) : recover()));
   const vcfg = (name: string): EndpointConfig | undefined => opts.validate?.endpoints[name]?.cfg;
   const vParse = (name: string, data: unknown): unknown => {
     const c = vcfg(name);
@@ -366,8 +381,9 @@ export function client<S extends AnySpec>(opts: ClientOptions): ApiClient<S> {
       const id = frame.id;
       const again = resendable.get(id);
       resendable.delete(id);
-      if (again !== undefined && frame.$status === 401) {
-        /* refused for its credentials: hold the call while the app signs in again, then send it once more */
+      if (again !== undefined && frame.$status === 401 && frame.$final !== true) {
+        /* refused for its credentials: hold the call while the app signs in again, then send it once more (a `$final`
+           refusal is the transport's, after the recovery already ran for it) */
         void recover().then((signedIn) => {
           if (!pending.has(id) && !streamQueues.has(id)) {return;} // aborted meanwhile
           if (signedIn) {ws.send(again);}

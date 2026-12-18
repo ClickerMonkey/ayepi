@@ -23,6 +23,7 @@ export type { ClientWs, ClientOptions, ApiClient, GetUrlKeys } from '../client';
 export { createConnectivity } from '../connectivity';
 export type { Connectivity, ConnStatus, ConnectivityOptions, WhenOnlineOptions } from '../connectivity';
 export { wsTransport } from '../ws-transport';
+export { DISCONNECTED_STATUS, FORBIDDEN_CLOSE_CODE, UNAUTHORIZED_CLOSE_CODE } from '../ws-calls';
 export type { WsTransport, WsTransportOptions, WsState, BackoffOptions, HeartbeatOptions, WebSocketLike, WebSocketCtor, WsMessageEvent } from '../ws-transport';
 export { ApiError } from '../errors';
 export type { Manifest, ManifestEndpoint, ManifestEvent, HttpMethod } from '../manifest';

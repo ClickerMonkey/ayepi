@@ -122,7 +122,7 @@ export { implement, server, localClient } from './server';
 export { peers, Peers, peerHost } from './peer';
 export type { Peer, PeerKeys, PeersOptions, PeerHost, PeerSource, PeerListener } from './peer';
 export type { Serves } from './served';
-export { DISCONNECTED_STATUS, REVERSE_ID } from './ws-calls';
+export { DISCONNECTED_STATUS, FORBIDDEN_CLOSE_CODE, REVERSE_ID, UNAUTHORIZED_CLOSE_CODE } from './ws-calls';
 
 /* --- docs UI --- */
 export type { DocsOptions } from './docs-ui';
