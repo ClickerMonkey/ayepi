@@ -101,7 +101,9 @@ the queued reads run, and the socket is terminated only if no pong has been read
 again waits again). A check on time, or late by no more than the slack, terminates a silent socket at once, so a
 dead peer is closed within two intervals while the loop runs freely. Lateness is measured with `clock`.
 
-The constants `HEARTBEAT_SLACK` (1 000) and `HEARTBEAT_GRACE` (2 000) are exported.
+The constants `HEARTBEAT_SLACK` (1 000) and `HEARTBEAT_GRACE` (2 000) are exported, and the close codes
+`EXPIRED_CLOSE_CODE` (4001), `UNAUTHORIZED_CLOSE_CODE` (4401) and `FORBIDDEN_CLOSE_CODE` (4403, the last two
+re-exported from `@ayepi/core`).
 
 ### `createRequestListener(app)`
 
@@ -149,6 +151,7 @@ interface SocketOptions {
   readonly clock?: () => number; // what closeAt and heartbeat lateness are measured against; default Date.now
   readonly maxPayload?: number; // largest message a socket may send (bytes); default ws's 100 MiB
   readonly admit?: (req: Request) => boolean | Promise<boolean>; // take this upgrade? refused ones get 429
+  readonly authorize?: (req: Request) => boolean | 'forbidden' | Promise<boolean | 'forbidden'>; // may these credentials open a socket?
 }
 ```
 
@@ -162,11 +165,24 @@ interface SocketOptions {
   the socket, typically just before the credential it opened with expires. The socket is
   closed with code `EXPIRED_CLOSE_CODE` (4001); a client created with a URL function
   (`wsTransport(() => url)`) reconnects with the credential it holds now. `undefined` keeps it open.
+  A time already reached when the upgrade arrives means the credential is spent: the socket is
+  closed at once with `UNAUTHORIZED_CLOSE_CODE` (4401, reason `'unauthorized'`) instead, as for
+  `authorize` below, so the client signs in again.
 - `maxPayload` — the largest message a socket may send, in bytes. A bigger one closes the socket
   with code 1009 before it reaches the app.
 - `admit` — read from the upgrade `Request` before it becomes a socket (to cap open sockets per
   address, say). It may answer later (a promise). A refused upgrade, or one whose check throws, is answered
   `429 Too Many Requests` and never reaches `app.ws.open`; an admitted one opens with that same `Request`.
+- `authorize` — read from the upgrade `Request` once `admit` took it (its token, e.g. `?access_token=`):
+  may these credentials open a socket? `true` opens it. `false` (no or bad credentials) and `'forbidden'`
+  (valid credentials that may not open it) take the upgrade and close the socket at once with
+  `UNAUTHORIZED_CLOSE_CODE` (4401, reason `'unauthorized'`) or `FORBIDDEN_CLOSE_CODE` (4403, reason
+  `'forbidden'`); a check that throws closes it with 1011. A refused socket never reaches `app.ws.open` and
+  none of its frames is read. A browser cannot read the status of a refused upgrade (a `401` looks like an
+  unreachable server), but it reads a close code: `wsTransport` signs in again on 4401 (its client's
+  `unauthorized` hook), reconnects and sends those frames again, and fails its calls 403 on 4403 (see
+  `ayepi-core-client.md`, Refused sockets). Calls on an opened socket are checked one by one by the app's
+  middleware. Omitted: every admitted upgrade opens.
 - The upgrade `Request` handed to `app.ws.open` carries a `signal` that aborts when the
   socket closes.
 - **Returns** the underlying `ws` `WebSocketServer` — call `.close()` to stop

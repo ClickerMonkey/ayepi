@@ -189,6 +189,24 @@ This is what lets the **same** `bearerAuth` def protect HTTP endpoints *and* ws 
 **event subscriptions** (`events: { ev: { …, guard: [auth] } }`). Mint tokens server-side at a
 public REST `login` endpoint (`signJwt`); the client never signs.
 
+Each ws call is checked when it arrives, so a socket opened with an expired token answers its calls `401`.
+To refuse the socket itself, check the token at the upgrade with `@ayepi/node`'s `authorize` (or `closeAt`): a
+refused socket is closed with `4401`, which `wsTransport` answers by signing in again (the client's `unauthorized`
+hook) and sending the refused calls on the next socket (see `ayepi-node.md` and `ayepi-core-client.md`):
+
+```ts
+upgradeHandler(app, {
+  authorize: (req) => {
+    try {
+      verifyJwt(new URL(req.url).searchParams.get('access_token') ?? '', { secret })
+      return true
+    } catch {
+      return false
+    }
+  },
+})
+```
+
 ## Basic
 
 The def is frontend-safe (just `{ user }` + the `basicAuth` scheme); the `verify` credential

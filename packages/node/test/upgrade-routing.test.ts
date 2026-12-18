@@ -1,14 +1,15 @@
 /**
  * Several ayepi apps' sockets on one `http.Server` (`upgradeHandler` + `routeUpgrades`), and closing a socket when
- * its `closeAt` time comes (`EXPIRED_CLOSE_CODE`), so a client reconnects with a fresh credential.
+ * its `closeAt` time comes (`EXPIRED_CLOSE_CODE`), so a client reconnects with a fresh credential; a socket refused
+ * for its credentials is taken and closed at once (`UNAUTHORIZED_CLOSE_CODE` / `FORBIDDEN_CLOSE_CODE`).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { z } from 'zod';
-import { endpoint, implement, server, spec } from '@ayepi/core';
-import { EXPIRED_CLOSE_CODE, routeUpgrades, upgradeHandler, type UpgradeHandler } from '../src/index';
+import { ApiError, client, ctx, endpoint, implement, middleware, reject, server, spec, use, wsTransport } from '@ayepi/core';
+import { EXPIRED_CLOSE_CODE, FORBIDDEN_CLOSE_CODE, UNAUTHORIZED_CLOSE_CODE, routeUpgrades, upgradeHandler, type UpgradeHandler } from '../src/index';
 
 /** An app whose one ws call answers with its own name, so a test can tell which app took a socket. */
 function named(name: string) {
@@ -137,5 +138,115 @@ describe('maxPayload, admit and close', () => {
     const handler: UpgradeHandler = upgradeHandler(app);
     const port = await listen({ '/ws': handler });
     expect(await closeOf(`ws://127.0.0.1:${port}/ws`)).toBe(4010);
+  });
+});
+
+describe('refusing a socket for its credentials (close codes, not refused upgrades)', () => {
+  /** An app that counts the sockets it opened, so a test can tell a refused socket never became a WsConn. */
+  function counted() {
+    const app = named('browser');
+    const opened = app.ws.open.bind(app.ws);
+    const seen = { opens: 0 };
+    app.ws.open = (send, req) => {
+      seen.opens++;
+      return opened(send, req);
+    };
+    return { app, seen };
+  }
+
+  /** Open a socket, send a call at once, and resolve with how it closed and how many frames came back. */
+  function refusal(url: string): Promise<{ code: number; reason: string; frames: number }> {
+    return new Promise((resolve) => {
+      let frames = 0;
+      const ws = new WebSocket(url);
+      ws.on('open', () => ws.send(JSON.stringify({ id: '1', type: 'who', data: {} })));
+      ws.on('message', () => frames++);
+      ws.on('close', (code, reason) => resolve({ code, reason: String(reason), frames }));
+    });
+  }
+
+  it('closes with 4401 when closeAt has already passed at the upgrade, before the socket is opened', async () => {
+    const { app, seen } = counted();
+    const now = Date.now();
+    const port = await listen({ '/ws': upgradeHandler(app, { closeAt: (req) => (new URL(req.url).searchParams.get('token') === 'old' ? now - 1 : now + 60_000), clock: () => now }) });
+    expect(await refusal(`ws://127.0.0.1:${port}/ws?token=old`)).toEqual({ code: UNAUTHORIZED_CLOSE_CODE, reason: 'unauthorized', frames: 0 });
+    expect(seen.opens).toBe(0);
+    expect(await ask(`ws://127.0.0.1:${port}/ws?token=new`)).toBe('browser');
+    expect(seen.opens).toBe(1);
+  });
+
+  it('authorize: false → 4401, "forbidden" → 4403, a throw → 1011, true → open', async () => {
+    const { app, seen } = counted();
+    const verdicts: Record<string, () => boolean | 'forbidden' | Promise<boolean | 'forbidden'>> = {
+      bad: () => false,
+      banned: () => Promise.resolve('forbidden'),
+      broken: () => { throw new Error('boom'); },
+      good: () => Promise.resolve(true),
+    };
+    const port = await listen({ '/ws': upgradeHandler(app, { authorize: (req) => verdicts[new URL(req.url).searchParams.get('token') ?? '']!() }) });
+    expect(await refusal(`ws://127.0.0.1:${port}/ws?token=bad`)).toEqual({ code: UNAUTHORIZED_CLOSE_CODE, reason: 'unauthorized', frames: 0 });
+    expect(await refusal(`ws://127.0.0.1:${port}/ws?token=banned`)).toEqual({ code: FORBIDDEN_CLOSE_CODE, reason: 'forbidden', frames: 0 });
+    expect(await refusal(`ws://127.0.0.1:${port}/ws?token=broken`)).toEqual({ code: 1011, reason: 'authorize failed', frames: 0 });
+    expect(seen.opens).toBe(0);
+    expect(await ask(`ws://127.0.0.1:${port}/ws?token=good`)).toBe('browser');
+  });
+
+  it('admit runs first: an upgrade it refuses gets 429 and never reaches authorize', async () => {
+    let asked = 0;
+    const handler = upgradeHandler(named('browser'), {
+      admit: (req) => new URL(req.url).searchParams.get('ok') === '1',
+      authorize: () => (asked++, true),
+    });
+    const port = await listen({ '/ws': handler });
+    expect(await closeOf(`ws://127.0.0.1:${port}/ws`)).toBe('error');
+    expect(asked).toBe(0);
+    expect(await ask(`ws://127.0.0.1:${port}/ws?ok=1`)).toBe('browser');
+    expect(asked).toBe(1);
+  });
+
+  it('end to end: a client whose token expired while it was away signs in again and its queued calls succeed', async () => {
+    let valid = 'fresh';
+    const auth = middleware('auth', { provides: ctx<{ user: string }>() });
+    const api = spec({ endpoints: { whoami: use(auth).endpoint({ ws: 'whoami', response: z.object({ user: z.string() }) }) } });
+    const app = server(api, [
+      implement(api)
+        .middleware(auth, async (io) => {
+          const token = new URL(io.req.url).searchParams.get('access_token');
+          if (token !== valid) {throw reject(401, 'UNAUTHORIZED');}
+          return io.next({ user: token });
+        })
+        .handlers({ whoami: ({ user }) => ({ user }) }),
+    ]);
+    const port = await listen({ '/ws': upgradeHandler(app, { authorize: (req) => new URL(req.url).searchParams.get('access_token') === valid }) });
+    const held = { token: 'expired', hooks: 0, refreshes: true };
+    const socket = wsTransport(() => `ws://127.0.0.1:${port}/ws?access_token=${held.token}`, { WebSocket, heartbeat: false, whileDisconnected: 'queue' });
+    const sdk = client<typeof api>({
+      baseUrl: `http://127.0.0.1:${port}`,
+      manifest: api,
+      headers: () => ({ authorization: `Bearer ${held.token}` }),
+      ws: socket,
+      prefer: 'ws',
+      unauthorized: async () => {
+        held.hooks++;
+        if (!held.refreshes) {return false;} // the refresh token was refused too
+        held.token = valid;
+        socket.reconnect();
+        return true;
+      },
+    });
+    try {
+      expect(await Promise.all([sdk.call('whoami'), sdk.call('whoami')])).toEqual([{ user: 'fresh' }, { user: 'fresh' }]);
+      expect(held.hooks).toBe(1);
+      // the refresh fails: the waiting call gets a 401, not "unreachable"
+      valid = 'rotated';
+      held.refreshes = false;
+      socket.reconnect();
+      const failed = await sdk.call('whoami').catch((e: unknown) => e);
+      expect(failed).toBeInstanceOf(ApiError);
+      expect(failed).toMatchObject({ status: 401, code: 'UNAUTHORIZED' });
+      expect(held.hooks).toBe(2);
+    } finally {
+      socket.close();
+    }
   });
 });

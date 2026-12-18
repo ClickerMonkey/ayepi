@@ -27,7 +27,7 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { AnySpec, Server, WsConn } from '@ayepi/core';
+import { FORBIDDEN_CLOSE_CODE, UNAUTHORIZED_CLOSE_CODE, type AnySpec, type Server, type WsConn } from '@ayepi/core';
 
 /** A minimal structural view of the ayepi server surface this adapter drives. */
 type AnyApp = Server<AnySpec>;
@@ -80,6 +80,11 @@ export interface SocketOptions {
    * credential it opened with expires. The socket is closed with code {@link EXPIRED_CLOSE_CODE}, and a client whose
    * URL is a function (`wsTransport(() => url)`) reconnects with the credential it holds now. `undefined` keeps the
    * socket open. Off when omitted.
+   *
+   * A time already reached when the upgrade arrives means the credential is spent: the upgrade is taken and the socket
+   * closed at once with {@link UNAUTHORIZED_CLOSE_CODE} (`'unauthorized'`), before it becomes a {@link WsConn} or
+   * any frame is read, so a `wsTransport` signs in again (its client's `unauthorized` hook) and sends those frames
+   * on the next socket.
    */
   readonly closeAt?: (req: Request) => number | undefined;
   /** The clock `closeAt` and heartbeat lateness are measured against (ms since the epoch). Default `Date.now`. */
@@ -95,6 +100,16 @@ export interface SocketOptions {
    * `app.ws.open`; the `Request` an admitted one opens with is this same object. Default: every one.
    */
   readonly admit?: (req: Request) => boolean | Promise<boolean>;
+  /**
+   * Whether the upgrade's credentials may open a socket, read from its `Request` once {@link SocketOptions.admit}
+   * took it: `true` opens it; `false` (no or bad credentials) and `'forbidden'` (valid credentials that may not
+   * open it) take the upgrade and close the socket at once, with {@link UNAUTHORIZED_CLOSE_CODE} (`'unauthorized'`)
+   * or {@link FORBIDDEN_CLOSE_CODE} (`'forbidden'`), before it becomes a {@link WsConn} or any frame is read. A
+   * check that throws closes it with 1011. A browser cannot read the status of a refused upgrade, only a close code,
+   * so this is how its `wsTransport` tells "sign in again" from "unreachable". Default: every one opens (calls on it are
+   * checked one by one by the app's middleware).
+   */
+  readonly authorize?: (req: Request) => boolean | 'forbidden' | Promise<boolean | 'forbidden'>;
 }
 
 /** Options for {@link handleUpgrade}. */
@@ -105,6 +120,14 @@ export interface UpgradeOptions extends SocketOptions {
 
 /** The close code a socket gets when its {@link SocketOptions.closeAt} time comes. */
 export const EXPIRED_CLOSE_CODE = 4001;
+export { FORBIDDEN_CLOSE_CODE, UNAUTHORIZED_CLOSE_CODE };
+
+/** Why a taken upgrade is closed at once instead of opened. */
+interface Refusal { readonly code: number; readonly reason: string }
+const UNAUTHORIZED: Refusal = { code: UNAUTHORIZED_CLOSE_CODE, reason: 'unauthorized' };
+const FORBIDDEN: Refusal = { code: FORBIDDEN_CLOSE_CODE, reason: 'forbidden' };
+/** `authorize` threw: an internal error (1011). */
+const AUTHORIZE_FAILED: Refusal = { code: 1011, reason: 'authorize failed' };
 
 /** Default {@link SocketOptions.heartbeatSlack}: a heartbeat check this late (ms) means the event loop was held. */
 export const HEARTBEAT_SLACK = 1_000;
@@ -291,7 +314,7 @@ export function handleUpgrade(app: AnyApp, server: http.Server, options?: string
  * {@link routeUpgrades} or an `upgrade` listener of your own.
  */
 export function upgradeHandler(app: AnyApp, options: SocketOptions = {}): UpgradeHandler {
-  const { heartbeat, heartbeatSlack = HEARTBEAT_SLACK, heartbeatGrace = HEARTBEAT_GRACE, closeAt, clock = Date.now, maxPayload, admit } = options;
+  const { heartbeat, heartbeatSlack = HEARTBEAT_SLACK, heartbeatGrace = HEARTBEAT_GRACE, closeAt, clock = Date.now, maxPayload, admit, authorize } = options;
   const sockets = new WebSocketServer({ noServer: true, ...(maxPayload === undefined ? {} : { maxPayload }) });
   const open = new WeakMap<WsConn, WebSocket>();
   return {
@@ -299,13 +322,20 @@ export function upgradeHandler(app: AnyApp, options: SocketOptions = {}): Upgrad
     upgrade(req, socket, head) {
       const closed = new AbortController();
       const request = toRequest(req, closed.signal);
-      const accept = (): void => sockets.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+      const accept = (refusal: Refusal | null): void => sockets.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+        const at = refusal === null && closeAt !== undefined ? closeAt(request) : undefined;
+        const refused = refusal ?? (at !== undefined && at <= clock() ? UNAUTHORIZED : null);
+        if (refused !== null) {
+          closed.abort();
+          ws.close(refused.code, refused.reason); // never a WsConn: no frame it sent is read
+          return;
+        }
         const conn = app.ws.open((frame) => {
           if (ws.readyState === ws.OPEN) {ws.send(frame);}
         }, request);
         open.set(conn, ws);
         const stopBeat = heartbeat === undefined ? () => {} : beat(ws, heartbeat, heartbeatSlack, heartbeatGrace, clock);
-        const stopExpiry = closeAt === undefined ? () => {} : expire(ws, closeAt(request), clock);
+        const stopExpiry = expire(ws, at, clock);
         const close = () => {
           stopBeat();
           stopExpiry();
@@ -318,14 +348,17 @@ export function upgradeHandler(app: AnyApp, options: SocketOptions = {}): Upgrad
         ws.on('close', close);
         ws.on('error', close);
       });
-      if (admit === undefined) {
-        accept();
+      if (admit === undefined && authorize === undefined) {
+        accept(null);
         return;
       }
       const refuse = (): void => {
         socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       };
-      void Promise.resolve().then(() => admit(request)).then((ok) => (ok ? accept() : refuse()), refuse);
+      const check = (): Promise<void> => Promise.resolve()
+        .then(() => (authorize === undefined ? true : authorize(request)))
+        .then((verdict) => accept(verdict === true ? null : verdict === 'forbidden' ? FORBIDDEN : UNAUTHORIZED), () => accept(AUTHORIZE_FAILED));
+      void Promise.resolve().then(() => (admit === undefined ? true : admit(request))).then((ok) => (ok ? check() : refuse()), refuse);
     },
     close(conn, code, reason) {
       open.get(conn)?.close(code, reason);
